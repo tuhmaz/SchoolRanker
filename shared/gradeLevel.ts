@@ -47,7 +47,8 @@ export const normalizeClassName = (className: string): string => {
 
 export const extractGradeLevel = (className?: string): number | null => {
   if (!className) return null;
-  const normalized = normalizeClassName(className);
+  // «الأول الثانوي» و«أول ثانوي» صف واحد
+  const normalized = normalizeClassName(className).replace(/الثانوي/g, "ثانوي");
   if (!normalized) return null;
 
   // البحث عن الكلمات المفتاحية من الأطول للأقصر لتجنب التطابقات الجزئية
