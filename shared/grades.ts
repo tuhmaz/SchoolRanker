@@ -1,5 +1,6 @@
 // قواعد جمع العلامات، مشتركة بين الواجهة والخادم.
-// المعادلات مطابقة لقالب mark_s.xlsx: المجموع يحتاج التقويمات الأربعة، والسنوي متوسط الفصلين.
+import { extractGradeLevel, isLowerLevelClassName, normalizeArabicDigits } from "./gradeLevel";
+
 export const TERM_MAX = 100;
 
 type Mark = number | null | undefined;
@@ -7,12 +8,25 @@ type StudentMarks = Record<string, unknown>;
 
 const isMark = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value);
 
-export const termTotal = (marks: Mark[]): number | null =>
-  marks.length > 0 && marks.every(isMark) ? (marks as number[]).reduce((sum, v) => sum + v, 0) : null;
+/**
+ * هل يحتاج الفصل إلى «التقويم الثالث»؟
+ * منذ 2026/2027 للصفوف 4-12: تقويم أول 30 وثانٍ 30 ونهائي 40 (المادة 4 من أسس النجاح).
+ * الصفوف 1-3 أربع فترات متساوية، والأعوام السابقة أربعة مكونات لكل الصفوف.
+ */
+export const needsThirdMark = (className?: string, year?: string): boolean => {
+  const grade = extractGradeLevel(className);
+  if (grade != null ? grade < 4 : isLowerLevelClassName(className)) return true;
+  const years = normalizeArabicDigits(String(year ?? "")).match(/20\d{2}/g);
+  return years ? Math.min(...years.map(Number)) < 2026 : false;
+};
 
-export const annualResult = (term1: Mark[], term2: Mark[]): number | null => {
-  const a = termTotal(term1);
-  const b = termTotal(term2);
+/** المجموع عند اكتمال العلامات. الترتيب: الأول، الثاني، الثالث، النهائي. */
+export const termTotal = (marks: Mark[], thirdMark = true): number | null =>
+  marks.length > 0 && marks.every((mark, i) => isMark(mark) || (i === 2 && !thirdMark)) ? partialSum(marks) : null;
+
+export const annualResult = (term1: Mark[], term2: Mark[], thirdMark = true): number | null => {
+  const a = termTotal(term1, thirdMark);
+  const b = termTotal(term2, thirdMark);
   return a != null && b != null ? Math.round((a + b) / 2) : null;
 };
 

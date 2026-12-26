@@ -151,3 +151,21 @@ test("a downloaded export is removed from disk", async () => {
   await new Promise((r) => setTimeout(r, 200));
   assert.equal(fs.existsSync(file), false);
 });
+
+for (const kind of ["main-gradebook", "side-gradebook"]) {
+  test(`${kind} totals a 30/30/40 term for grade 7 in 2026/2027`, async () => {
+    const p: any = { ...makeSchool("الصف السابع", 1, 1, 1), year: "2026/2027" };
+    const key = kind === "main-gradebook" ? "الصف السابع|||1|||مادة 1" : "الصف السابع|||1";
+    p.gradebook = { byGroup: { [key]: { gradesByStudentId: { "d0-0": {
+      t1Eval1: 27, t1Eval2: 25, t1Eval4: 33, t1Final: 33, t2Eval1: 25, t2Eval2: 23, t2Eval4: 30, t2Final: 30 } } } } };
+    const { books } = await exportBook(kind, p);
+    const cols = kind === "main-gradebook" ? ["H", "P", "Q"] : ["G", "M", "N"];
+    let found: unknown[] = [];
+    books[0].eachSheet((ws) => ws.eachRow((row) => {
+      if (String(row.getCell(2).value).startsWith("طالب تجريبي")) {
+        found = cols.map((c) => { const v: any = row.getCell(c).value; return v && typeof v === "object" ? v.result : v; });
+      }
+    }));
+    assert.deepEqual(found, [85, 78, 82]);
+  });
+}

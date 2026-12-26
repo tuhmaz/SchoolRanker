@@ -12,7 +12,7 @@ import { ArrowRight, BadgeCheck, Clock, Download, FileCheck, FileSpreadsheet, Lo
 import { useToast } from "@/hooks/use-toast";
 import { LoadingOverlay } from "@/components/LoadingOverlay";
 import { describeExport, downloadExport, requestExport } from "@/lib/exportFile";
-import { annualResult, partialSum, TERM_MAX } from "@shared/grades";
+import { annualResult, needsThirdMark, partialSum, TERM_MAX, termTotal } from "@shared/grades";
 
 type Student = { id: string; name: string; class: string; division: string };
 type ClassGroup = { className: string; divisions: Array<{ id: string; division: string; subjects?: Array<{ id: string; name: string }> }> };
@@ -840,11 +840,12 @@ export default function DashboardMainGradebook() {
                             const g = activeGrades[s.id] ?? {};
                             const t1 = [g.t1Eval1, g.t1Eval2, g.t1Eval3, g.t1Eval4].map((v) => normalizeGradeValue(v));
                             const t2 = [g.t2Eval1, g.t2Eval2, g.t2Eval3, g.t2Eval4].map((v) => normalizeGradeValue(v));
+                            const thirdMark = needsThirdMark(selectedClassName, settings?.year);
                             const t1Sum = partialSum(t1);
                             const t2Sum = partialSum(t2);
-                            const t1Result = t1.every((v) => v != null) || t1Sum > TERM_MAX ? t1Sum : null;
-                            const t2Result = t2.every((v) => v != null) || t2Sum > TERM_MAX ? t2Sum : null;
-                            const annual = t1Sum > TERM_MAX || t2Sum > TERM_MAX ? null : annualResult(t1, t2);
+                            const t1Result = t1Sum > TERM_MAX ? t1Sum : termTotal(t1, thirdMark);
+                            const t2Result = t2Sum > TERM_MAX ? t2Sum : termTotal(t2, thirdMark);
+                            const annual = t1Sum > TERM_MAX || t2Sum > TERM_MAX ? null : annualResult(t1, t2, thirdMark);
                             const totalClass = (sum: number) =>
                               `border border-border/60 px-3 py-2 text-center text-xs ${sum > TERM_MAX ? "bg-destructive/10 font-bold text-destructive" : "text-muted-foreground"}`;
 

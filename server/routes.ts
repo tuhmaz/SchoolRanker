@@ -8,7 +8,7 @@ import { DbSessionStore } from "./sessionStore";
 import { rateLimit } from "./rateLimit";
 import { isExportAvailable, pendingExportCount, registerExport, sendExport, startExportCleanup } from "./exportStore";
 import { ExportInputError, validateExport, type ExportKind } from "./exportValidation";
-import { annualResult, partialSum, term1Marks, term2Marks } from "@shared/grades";
+import { annualResult, needsThirdMark, partialSum, term1Marks, term2Marks } from "@shared/grades";
 import path from "path";
 import { fileURLToPath } from "url";
 import { dirname } from "path";
@@ -1541,7 +1541,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
               const t2Total = partialSum(effectiveT2Values);
               const t1Filled = effectiveT1Values.filter((v) => v != null).length;
               const t2Filled = effectiveT2Values.filter((v) => v != null).length;
-              const annual = annualResult(effectiveT1Values, effectiveT2Values);
+              const annual = annualResult(effectiveT1Values, effectiveT2Values, needsThirdMark(className, body.year));
               const noteText = typeof grade.note === "string" ? grade.note.trim() : "";
 
               if (t1Eval1Col != null) setCell(worksheet, startRow + idx, t1Eval1Col, effectiveT1Values[0] ?? undefined);

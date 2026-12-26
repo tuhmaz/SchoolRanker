@@ -11,7 +11,7 @@ import { ArrowRight, BadgeCheck, Clock, Download, FileSpreadsheet, Loader2, Prin
 import { useToast } from "@/hooks/use-toast";
 import { LoadingOverlay } from "@/components/LoadingOverlay";
 import { describeExport, downloadExport, requestExport } from "@/lib/exportFile";
-import { annualResult, partialSum, TERM_MAX } from "@shared/grades";
+import { annualResult, needsThirdMark, partialSum, TERM_MAX } from "@shared/grades";
 
 type Student = { id: string; name: string; class: string; division: string };
 type ClassGroup = { className: string; divisions: Array<{ id: string; division: string; subjects?: Array<{ id: string; name: string }> }> };
@@ -619,7 +619,7 @@ export default function DashboardSideGradebook() {
                           const t2Sum = partialSum(t2Values);
                           const t1Filled = t1Values.filter((v) => v != null).length;
                           const t2Filled = t2Values.filter((v) => v != null).length;
-                          const annual = t1Sum > TERM_MAX || t2Sum > TERM_MAX ? null : annualResult(t1Values, t2Values);
+                          const annual = t1Sum > TERM_MAX || t2Sum > TERM_MAX ? null : annualResult(t1Values, t2Values, needsThirdMark(selectedClassName, settings?.year));
                           const totalClass = (sum: number) =>
                             `border border-border/60 px-3 py-2 text-center text-xs ${sum > TERM_MAX ? "bg-destructive/10 font-bold text-destructive" : "text-muted-foreground"}`;
 
