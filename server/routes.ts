@@ -3,7 +3,12 @@ import { createServer, type Server } from "http";
 import session from "express-session";
 import createMemoryStore from "memorystore";
 import { z } from "zod";
-import { storage, verifyPassword } from "./storage";
+import { database, storage, verifyPassword } from "./storage";
+import { DbSessionStore } from "./sessionStore";
+import { rateLimit } from "./rateLimit";
+import { isExportAvailable, pendingExportCount, registerExport, sendExport, startExportCleanup } from "./exportStore";
+import { ExportInputError, validateExport, type ExportKind } from "./exportValidation";
+import { annualResult, partialSum, term1Marks, term2Marks } from "@shared/grades";
 import path from "path";
 import { fileURLToPath } from "url";
 import { dirname } from "path";
@@ -22,9 +27,6 @@ import {
   type LessonAttendancePayload,
 } from "./exportLessonAttendance";
 import { generateScheduleWorkbook, type ScheduleExportPayload } from "./exportSchedule";
-
-// keep a map of generated files for download by id (memory-only)
-const exportFiles = new Map<string, string>();
 
 type ExportHistoryEntry = {
   id: string;
@@ -75,13 +77,12 @@ const resolveTemplatePath = (filename: string) => {
   return null;
 };
 
-const sendExportAndCleanup = (res: Response, id: string, exportPath: string) => {
-  res.download(exportPath, path.basename(exportPath), (err) => {
-    if (!err) {
-      fs.promises.unlink(exportPath).catch(() => {});
-    }
-    exportFiles.delete(id);
-  });
+const failExport = (res: Response, kind: ExportKind, error: any) => {
+  if (error instanceof ExportInputError) {
+    return res.status(400).json({ message: error.message });
+  }
+  console.error(`[export] ${kind}:`, error);
+  return res.status(500).json({ message: "تعذر إنشاء الملف. حاول مرة أخرى." });
 };
 
 const normalizeLabel = (value: unknown, fallback = "") => {
@@ -109,16 +110,30 @@ const resolveSessionSecret = () => {
 
 const MemoryStore = createMemoryStore(session);
 
-const buildSessionMiddleware = () =>
+const buildSessionStore = async (): Promise<session.Store> => {
+  const memory = () => new MemoryStore({ checkPeriod: 24 * 60 * 60 * 1000 });
+  if (!database) return memory();
+  try {
+    const store = new DbSessionStore(database);
+    await store.ensureTable();
+    await store.prune();
+    setInterval(() => store.prune().catch(() => {}), 24 * 60 * 60 * 1000).unref();
+    return store;
+  } catch (error) {
+    // تعطل جدول الجلسات يجب ألا يوقف الموقع: نعود إلى الذاكرة كما كان سابقًا.
+    console.error("[session] database store unavailable, using memory:", error);
+    return memory();
+  }
+};
+
+const buildSessionMiddleware = (store: session.Store) =>
   session({
     name: "khadmatak.sid",
     secret: resolveSessionSecret(),
     resave: false,
     saveUninitialized: false,
     rolling: true,
-    store: new MemoryStore({
-      checkPeriod: 24 * 60 * 60 * 1000,
-    }),
+    store,
     cookie: {
       httpOnly: true,
       sameSite: "lax",
@@ -567,11 +582,14 @@ export async function registerRoutes(app: Express): Promise<Server> {
     );
   }
 
-  app.use(buildSessionMiddleware());
+  app.use(buildSessionMiddleware(await buildSessionStore()));
 
+  startExportCleanup(path.resolve(projectRoot, "exports"));
+  // الحدود واسعة لأن معلمي المدرسة الواحدة يتشاركون غالبًا عنوان IP واحدًا.
+  app.post("/api/export/*", rateLimit(60, 10 * 60 * 1000, "عدد كبير من طلبات التصدير. حاول بعد عشر دقائق."));
   app.use("/api/export", attachUserIfAuthenticated);
 
-  app.post("/api/auth/register", async (req, res) => {
+  app.post("/api/auth/register", rateLimit(20, 60 * 60 * 1000, "عدد كبير من الحسابات الجديدة. حاول بعد ساعة."), async (req, res) => {
     const parsed = registerSchema.safeParse(req.body);
     if (!parsed.success) {
       return res.status(400).json({ message: "invalid payload" });
@@ -669,7 +687,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
       stats,
       runtime: {
         now: new Date().toISOString(),
-        pendingDownloads: exportFiles.size,
+        pendingDownloads: pendingExportCount(),
       },
     });
   });
@@ -679,8 +697,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
     const entries = exportHistoryByUserId.get(user.id) ?? [];
 
     const exports = entries.map((entry) => {
-      const exportPath = exportFiles.get(entry.id);
-      const available = Boolean(exportPath && fs.existsSync(exportPath));
+      const available = isExportAvailable(entry.id);
       const downloadUrl =
         entry.kind === "schedule"
           ? `/api/export/schedule/${encodeURIComponent(entry.id)}`
@@ -713,8 +730,13 @@ export async function registerRoutes(app: Express): Promise<Server> {
 
     const user = (res.locals as any).user;
     const syncedAt = new Date().toISOString();
-    const data = await applyUserContext(user, { ...parsed.data, syncedAt } as any);
-    const stored = await storage.upsertTeacherRecords(String(user.id), data as any);
+    const incoming = await applyUserContext(user, { ...parsed.data, syncedAt } as any);
+    const stored = await storage.updateTeacherRecords(String(user.id), (existing) => {
+      // نستبدل حقول هذه الصفحة فقط ونبقي العلامات والحضور وسجلات الأداء المحفوظة.
+      const kept: Record<string, unknown> = { ...existing };
+      Object.keys(teacherRecordsUpsertSchema.shape).forEach((field) => delete kept[field]);
+      return { ...kept, ...incoming } as any;
+    });
     return res.json({ ok: true, record: { data: stored.data, updatedAt: stored.updatedAt } });
   });
 
@@ -738,39 +760,35 @@ export async function registerRoutes(app: Express): Promise<Server> {
     }
 
     const user = (res.locals as any).user as { id: string };
-    const record = await storage.getTeacherRecords(user.id);
     const now = new Date().toISOString();
+    const stored = await storage.updateTeacherRecords(String(user.id), (existing) => {
+      const baseData: any = existing;
 
-    const baseData: any = record?.data ?? {
-      students: [],
-      classes: [],
-    };
+      if (!Array.isArray(baseData.students)) baseData.students = [];
+      if (!Array.isArray(baseData.classes)) baseData.classes = [];
 
-    if (!Array.isArray(baseData.students)) baseData.students = [];
-    if (!Array.isArray(baseData.classes)) baseData.classes = [];
+      const normalizedClassName = normalizeLabel(parsed.data.className, "غير محدد");
+      const normalizedDivision = normalizeLabel(parsed.data.division, "بدون شعبة");
+      const key = `${normalizedClassName}|||${normalizedDivision}`;
 
-    const normalizedClassName = normalizeLabel(parsed.data.className, "غير محدد");
-    const normalizedDivision = normalizeLabel(parsed.data.division, "بدون شعبة");
-    const key = `${normalizedClassName}|||${normalizedDivision}`;
+      const currentState: any = baseData.sideGradebook && typeof baseData.sideGradebook === "object" ? baseData.sideGradebook : {};
+      const byGroup: any = currentState.byGroup && typeof currentState.byGroup === "object" ? currentState.byGroup : {};
 
-    const currentState: any = baseData.sideGradebook && typeof baseData.sideGradebook === "object" ? baseData.sideGradebook : {};
-    const byGroup: any = currentState.byGroup && typeof currentState.byGroup === "object" ? currentState.byGroup : {};
+      byGroup[key] = {
+        className: normalizedClassName,
+        division: normalizedDivision,
+        gradesByStudentId: parsed.data.gradesByStudentId ?? {},
+        updatedAt: now,
+      };
 
-    byGroup[key] = {
-      className: normalizedClassName,
-      division: normalizedDivision,
-      gradesByStudentId: parsed.data.gradesByStudentId ?? {},
-      updatedAt: now,
-    };
-
-    const nextState = {
-      ...currentState,
-      version: Number(currentState.version ?? 1),
-      byGroup,
-      updatedAt: now,
-    };
-
-    const stored = await storage.upsertTeacherRecords(String(user.id), { ...baseData, sideGradebook: nextState } as any);
+      const nextState = {
+        ...currentState,
+        version: Number(currentState.version ?? 1),
+        byGroup,
+        updatedAt: now,
+      };
+      return { ...baseData, sideGradebook: nextState } as any;
+    });
     return res.json({ ok: true, sideGradebook: (stored.data as any)?.sideGradebook ?? null, updatedAt: stored.updatedAt });
   });
 
@@ -788,41 +806,37 @@ export async function registerRoutes(app: Express): Promise<Server> {
     }
 
     const user = (res.locals as any).user as { id: string };
-    const record = await storage.getTeacherRecords(user.id);
     const now = new Date().toISOString();
+    const stored = await storage.updateTeacherRecords(String(user.id), (existing) => {
+      const baseData: any = existing;
 
-    const baseData: any = record?.data ?? {
-      students: [],
-      classes: [],
-    };
+      if (!Array.isArray(baseData.students)) baseData.students = [];
+      if (!Array.isArray(baseData.classes)) baseData.classes = [];
 
-    if (!Array.isArray(baseData.students)) baseData.students = [];
-    if (!Array.isArray(baseData.classes)) baseData.classes = [];
+      const normalizedClassName = normalizeLabel(parsed.data.className, "غير محدد");
+      const normalizedDivision = normalizeLabel(parsed.data.division, "بدون شعبة");
+      const normalizedSubject = normalizeLabel(parsed.data.subject, "غير محدد");
+      const key = `${normalizedClassName}|||${normalizedDivision}|||${normalizedSubject}`;
 
-    const normalizedClassName = normalizeLabel(parsed.data.className, "غير محدد");
-    const normalizedDivision = normalizeLabel(parsed.data.division, "بدون شعبة");
-    const normalizedSubject = normalizeLabel(parsed.data.subject, "غير محدد");
-    const key = `${normalizedClassName}|||${normalizedDivision}|||${normalizedSubject}`;
+      const currentState: any = baseData.mainGradebook && typeof baseData.mainGradebook === "object" ? baseData.mainGradebook : {};
+      const byGroup: any = currentState.byGroup && typeof currentState.byGroup === "object" ? currentState.byGroup : {};
 
-    const currentState: any = baseData.mainGradebook && typeof baseData.mainGradebook === "object" ? baseData.mainGradebook : {};
-    const byGroup: any = currentState.byGroup && typeof currentState.byGroup === "object" ? currentState.byGroup : {};
+      byGroup[key] = {
+        className: normalizedClassName,
+        division: normalizedDivision,
+        subject: normalizedSubject,
+        gradesByStudentId: parsed.data.gradesByStudentId ?? {},
+        updatedAt: now,
+      };
 
-    byGroup[key] = {
-      className: normalizedClassName,
-      division: normalizedDivision,
-      subject: normalizedSubject,
-      gradesByStudentId: parsed.data.gradesByStudentId ?? {},
-      updatedAt: now,
-    };
-
-    const nextState = {
-      ...currentState,
-      version: Number(currentState.version ?? 1),
-      byGroup,
-      updatedAt: now,
-    };
-
-    const stored = await storage.upsertTeacherRecords(String(user.id), { ...baseData, mainGradebook: nextState } as any);
+      const nextState = {
+        ...currentState,
+        version: Number(currentState.version ?? 1),
+        byGroup,
+        updatedAt: now,
+      };
+      return { ...baseData, mainGradebook: nextState } as any;
+    });
     return res.json({ ok: true, mainGradebook: (stored.data as any)?.mainGradebook ?? null, updatedAt: stored.updatedAt });
   });
 
@@ -845,33 +859,29 @@ export async function registerRoutes(app: Express): Promise<Server> {
     if (!parsed.success) {
       return res.status(400).json({ message: "invalid payload" });
     }
+    const { divisionId } = parsed.data;
 
     const user = (res.locals as any).user as { id: string };
-    const record = await storage.getTeacherRecords(user.id);
     const now = new Date().toISOString();
+    const stored = await storage.updateTeacherRecords(String(user.id), (existing) => {
+      const baseData: any = existing;
 
-    const baseData: any = record?.data ?? {
-      students: [],
-      classes: [],
-    };
+      if (!Array.isArray(baseData.students)) baseData.students = [];
+      if (!Array.isArray(baseData.classes)) baseData.classes = [];
 
-    if (!Array.isArray(baseData.students)) baseData.students = [];
-    if (!Array.isArray(baseData.classes)) baseData.classes = [];
+      const currentState: any = baseData.attendance && typeof baseData.attendance === "object" ? baseData.attendance : {};
+      const byDivisionId: any = currentState.byDivisionId && typeof currentState.byDivisionId === "object" ? currentState.byDivisionId : {};
 
-    const divisionId = parsed.data.divisionId;
-    const currentState: any = baseData.attendance && typeof baseData.attendance === "object" ? baseData.attendance : {};
-    const byDivisionId: any = currentState.byDivisionId && typeof currentState.byDivisionId === "object" ? currentState.byDivisionId : {};
+      byDivisionId[divisionId] = parsed.data.attendanceByDate ?? {};
 
-    byDivisionId[divisionId] = parsed.data.attendanceByDate ?? {};
-
-    const nextState = {
-      ...currentState,
-      version: Number(currentState.version ?? 1),
-      byDivisionId,
-      updatedAt: now,
-    };
-
-    const stored = await storage.upsertTeacherRecords(String(user.id), { ...baseData, attendance: nextState } as any);
+      const nextState = {
+        ...currentState,
+        version: Number(currentState.version ?? 1),
+        byDivisionId,
+        updatedAt: now,
+      };
+      return { ...baseData, attendance: nextState } as any;
+    });
     const storedAttendance = (stored.data as any)?.attendance ?? null;
     const storedByDivisionId =
       storedAttendance?.byDivisionId && typeof storedAttendance.byDivisionId === "object" ? storedAttendance.byDivisionId : {};
@@ -898,39 +908,35 @@ export async function registerRoutes(app: Express): Promise<Server> {
     }
 
     const user = (res.locals as any).user as { id: string };
-    const record = await storage.getTeacherRecords(user.id);
     const now = new Date().toISOString();
+    const stored = await storage.updateTeacherRecords(String(user.id), (existing) => {
+      const baseData: any = existing;
 
-    const baseData: any = record?.data ?? {
-      students: [],
-      classes: [],
-    };
+      if (!Array.isArray(baseData.students)) baseData.students = [];
+      if (!Array.isArray(baseData.classes)) baseData.classes = [];
 
-    if (!Array.isArray(baseData.students)) baseData.students = [];
-    if (!Array.isArray(baseData.classes)) baseData.classes = [];
+      const currentState: any =
+        baseData.lessonAttendance && typeof baseData.lessonAttendance === "object" ? baseData.lessonAttendance : {};
 
-    const currentState: any =
-      baseData.lessonAttendance && typeof baseData.lessonAttendance === "object" ? baseData.lessonAttendance : {};
+      const incomingSessions =
+        Array.isArray(parsed.data.sessions) && parsed.data.sessions.length > 0
+          ? parsed.data.sessions
+          : Array.isArray(parsed.data.lessons) && parsed.data.lessons.length > 0
+            ? parsed.data.lessons.map((lesson) => ({ ...lesson, presentById: {} }))
+            : [];
 
-    const incomingSessions =
-      Array.isArray(parsed.data.sessions) && parsed.data.sessions.length > 0
-        ? parsed.data.sessions
-        : Array.isArray(parsed.data.lessons) && parsed.data.lessons.length > 0
-          ? parsed.data.lessons.map((lesson) => ({ ...lesson, presentById: {} }))
-          : [];
-
-    const nextState = {
-      ...currentState,
-      version: Number(currentState.version ?? 1),
-      sessions: incomingSessions,
-      day: parsed.data.day ?? currentState.day ?? "",
-      date: parsed.data.date ?? currentState.date ?? "",
-      teacherName: parsed.data.teacherName,
-      signature: parsed.data.signature,
-      updatedAt: now,
-    };
-
-    const stored = await storage.upsertTeacherRecords(String(user.id), { ...baseData, lessonAttendance: nextState } as any);
+      const nextState = {
+        ...currentState,
+        version: Number(currentState.version ?? 1),
+        sessions: incomingSessions,
+        day: parsed.data.day ?? currentState.day ?? "",
+        date: parsed.data.date ?? currentState.date ?? "",
+        teacherName: parsed.data.teacherName,
+        signature: parsed.data.signature,
+        updatedAt: now,
+      };
+      return { ...baseData, lessonAttendance: nextState } as any;
+    });
     return res.json({ ok: true, lessonAttendance: (stored.data as any)?.lessonAttendance ?? null, updatedAt: stored.updatedAt });
   });
 
@@ -948,30 +954,26 @@ export async function registerRoutes(app: Express): Promise<Server> {
     }
 
     const user = (res.locals as any).user as { id: string };
-    const record = await storage.getTeacherRecords(user.id);
     const now = new Date().toISOString();
+    const stored = await storage.updateTeacherRecords(String(user.id), (existing) => {
+      const baseData: any = existing;
 
-    const baseData: any = record?.data ?? {
-      students: [],
-      classes: [],
-    };
+      if (!Array.isArray(baseData.students)) baseData.students = [];
+      if (!Array.isArray(baseData.classes)) baseData.classes = [];
 
-    if (!Array.isArray(baseData.students)) baseData.students = [];
-    if (!Array.isArray(baseData.classes)) baseData.classes = [];
+      const currentState: any =
+        baseData.dashboardPerformance && typeof baseData.dashboardPerformance === "object" ? baseData.dashboardPerformance : {};
 
-    const currentState: any =
-      baseData.dashboardPerformance && typeof baseData.dashboardPerformance === "object" ? baseData.dashboardPerformance : {};
-
-    const nextState = {
-      ...currentState,
-      version: Number(currentState.version ?? 1),
-      templates: parsed.data.templates ?? [],
-      archives: parsed.data.archives ?? [],
-      activeArchiveId: parsed.data.activeArchiveId,
-      updatedAt: now,
-    };
-
-    const stored = await storage.upsertTeacherRecords(String(user.id), { ...baseData, dashboardPerformance: nextState } as any);
+      const nextState = {
+        ...currentState,
+        version: Number(currentState.version ?? 1),
+        templates: parsed.data.templates ?? [],
+        archives: parsed.data.archives ?? [],
+        activeArchiveId: parsed.data.activeArchiveId,
+        updatedAt: now,
+      };
+      return { ...baseData, dashboardPerformance: nextState } as any;
+    });
     return res.json({
       ok: true,
       dashboardPerformance: (stored.data as any)?.dashboardPerformance ?? null,
@@ -1010,56 +1012,56 @@ export async function registerRoutes(app: Express): Promise<Server> {
     }
 
     const user = (res.locals as any).user as { id: string };
-    const record = await storage.getTeacherRecords(user.id);
-    const baseData: any = record?.data ?? { students: [], classes: [], performanceRecords: [] };
-    
-    if (!Array.isArray(baseData.performanceRecords)) baseData.performanceRecords = [];
+    const stored = await storage.updateTeacherRecords(String(user.id), (existing) => {
+      const baseData: any = existing;
 
-    const now = new Date().toISOString();
-    let newRecord = {
-      ...parsed.data,
-      updatedAt: now,
-    };
+      if (!Array.isArray(baseData.performanceRecords)) baseData.performanceRecords = [];
 
-    if (newRecord.id) {
-        // Update existing
-        const index = baseData.performanceRecords.findIndex((r: any) => r.id === newRecord.id);
-        if (index !== -1) {
-             // Preserve original fields if needed, here just merge
-             const existing = baseData.performanceRecords[index];
-             baseData.performanceRecords[index] = { 
-                ...existing, 
-                ...newRecord,
-                // Ensure we don't overwrite creation date if we had one (not in schema currently but good practice)
-             };
-        } else {
-             baseData.performanceRecords.push(newRecord);
-        }
-    } else {
-        // Create new
-        newRecord.id = nanoid();
-        // Initial version
-        (newRecord as any).version = 1;
-        baseData.performanceRecords.push(newRecord);
-    }
+      const now = new Date().toISOString();
+      let newRecord = {
+        ...parsed.data,
+        updatedAt: now,
+      };
 
-    const stored = await storage.upsertTeacherRecords(String(user.id), baseData as any);
+      if (newRecord.id) {
+          // Update existing
+          const index = baseData.performanceRecords.findIndex((r: any) => r.id === newRecord.id);
+          if (index !== -1) {
+               // Preserve original fields if needed, here just merge
+               const existing = baseData.performanceRecords[index];
+               baseData.performanceRecords[index] = { 
+                  ...existing, 
+                  ...newRecord,
+                  // Ensure we don't overwrite creation date if we had one (not in schema currently but good practice)
+               };
+          } else {
+               baseData.performanceRecords.push(newRecord);
+          }
+      } else {
+          // Create new
+          newRecord.id = nanoid();
+          // Initial version
+          (newRecord as any).version = 1;
+          baseData.performanceRecords.push(newRecord);
+      }
+      return baseData as any;
+    });
     return res.json({ ok: true, performanceRecords: (stored.data as any)?.performanceRecords ?? [] });
   });
 
   app.delete("/api/dashboard/performance-records/:id", requireAuth, async (req, res) => {
     const user = (res.locals as any).user as { id: string };
     const recordId = req.params.id;
-    const record = await storage.getTeacherRecords(user.id);
-    const baseData: any = record?.data ?? { students: [], classes: [], performanceRecords: [] };
-    
-    if (Array.isArray(baseData.performanceRecords)) {
-        baseData.performanceRecords = baseData.performanceRecords.filter(
-          (pr: any) => pr.id !== recordId
-        );
-    }
-    
-    const stored = await storage.upsertTeacherRecords(String(user.id), baseData as any);
+    const stored = await storage.updateTeacherRecords(String(user.id), (existing) => {
+      const baseData: any = existing;
+
+      if (Array.isArray(baseData.performanceRecords)) {
+          baseData.performanceRecords = baseData.performanceRecords.filter(
+            (pr: any) => pr.id !== recordId
+          );
+      }
+      return baseData as any;
+    });
     return res.json({ ok: true, performanceRecords: (stored.data as any)?.performanceRecords ?? [] });
   });
 
@@ -1089,34 +1091,39 @@ export async function registerRoutes(app: Express): Promise<Server> {
 
   app.post("/api/export/main-gradebook", async (req, res) => {
     try {
+      validateExport("main-gradebook", req.body);
       const payload = req.body as MainGradebookPayload;
       const user = (res.locals as any).user;
       await applyUserContext(user, payload as any);
       const result = await generateMainGradebook(payload);
-      exportFiles.set(result.id, result.exportPath);
-      if (user?.id) {
-        recordExportForUser(user.id, {
-          id: result.id,
-          filename: result.filename,
-          kind: "main-gradebook",
-          createdAt: new Date().toISOString(),
-        });
-      }
-      return res.json({ ok: true, id: result.id, filename: result.filename });
+      result.parts.forEach((part) => {
+        registerExport(part.id, part.exportPath);
+        if (user?.id) {
+          recordExportForUser(user.id, {
+            id: part.id,
+            filename: part.filename,
+            kind: "main-gradebook",
+            createdAt: new Date().toISOString(),
+          });
+        }
+      });
+      const parts = result.parts.map(({ id, filename }) => ({ id, filename }));
+      return res.json({ ok: true, ...parts[0], parts, warnings: result.warnings });
     } catch (e: any) {
-      return res.status(500).json({ message: e?.message || "failed to export main gradebook" });
+      return failExport(res, "main-gradebook", e);
     }
   });
 
   app.post("/api/export/certificate", async (req, res) => {
     try {
+      validateExport("certificate", req.body);
       const payload = req.body as CertificateExportPayload;
       if (!payload || !Array.isArray(payload.students) || payload.students.length === 0) {
         return res.status(400).json({ message: "invalid payload" });
       }
 
       const result = await generateCertificateWorkbook(payload);
-      exportFiles.set(result.id, result.exportPath);
+      registerExport(result.id, result.exportPath);
       const user = (res.locals as any).user;
       if (user?.id) {
         recordExportForUser(user.id, {
@@ -1128,13 +1135,13 @@ export async function registerRoutes(app: Express): Promise<Server> {
       }
       return res.json({ ok: true, id: result.id, filename: result.filename, count: result.studentCount });
     } catch (e: any) {
-      console.error("[routes] Error exporting certificates:", e);
-      return res.status(500).json({ message: e?.message || "failed to export certificates" });
+      return failExport(res, "certificate", e);
     }
   });
 
   app.post("/api/export/lesson-attendance", async (req, res) => {
     try {
+      validateExport("lesson-attendance", req.body);
       const payload = req.body as LessonAttendancePayload;
       if (!payload) {
         return res.status(400).json({ message: "invalid payload" });
@@ -1143,7 +1150,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
       const user = (res.locals as any).user;
       await applyUserContext(user, payload as any);
       const result = await generateLessonAttendanceWorkbook(payload);
-      exportFiles.set(result.id, result.exportPath);
+      registerExport(result.id, result.exportPath);
       if (user?.id) {
         recordExportForUser(user.id, {
           id: result.id,
@@ -1154,15 +1161,13 @@ export async function registerRoutes(app: Express): Promise<Server> {
       }
       return res.json({ ok: true, id: result.id, filename: result.filename });
     } catch (e: any) {
-      console.error("[routes] Error exporting lesson attendance:", e);
-      return res
-        .status(500)
-        .json({ message: e?.message || "failed to export lesson attendance" });
+      return failExport(res, "lesson-attendance", e);
     }
   });
 
   app.post("/api/export/performance-cover", async (req, res) => {
     try {
+      validateExport("performance-cover", req.body);
       const payload = req.body as PerformanceCoverPayload;
       if (!payload) {
         return res.status(400).json({ message: "invalid payload" });
@@ -1171,7 +1176,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
       const user = (res.locals as any).user;
       await applyUserContext(user, payload as any);
       const result = await generatePerformanceCover(payload);
-      exportFiles.set(result.id, result.exportPath);
+      registerExport(result.id, result.exportPath);
       if (user?.id) {
         recordExportForUser(user.id, {
           id: result.id,
@@ -1182,12 +1187,13 @@ export async function registerRoutes(app: Express): Promise<Server> {
       }
       return res.json({ ok: true, id: result.id, filename: result.filename });
     } catch (e: any) {
-      return res.status(500).json({ message: e?.message || "failed to export cover" });
+      return failExport(res, "performance-cover", e);
     }
   });
 
   app.post("/api/export/attendance", async (req, res) => {
     try {
+      validateExport("attendance", req.body);
       console.log("[routes] Received attendance export request");
       const payload = req.body as AttendancePayload;
       const user = (res.locals as any).user;
@@ -1203,7 +1209,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
       const result = await generateAttendanceWorkbook(payload);
       console.log("[routes] Attendance workbook generated successfully:", result.filename);
       
-      exportFiles.set(result.id, result.exportPath);
+      registerExport(result.id, result.exportPath);
       if (user?.id) {
         recordExportForUser(user.id, {
           id: result.id,
@@ -1214,15 +1220,14 @@ export async function registerRoutes(app: Express): Promise<Server> {
       }
       return res.json({ ok: true, id: result.id, filename: result.filename });
     } catch (e: any) {
-      console.error("[routes] Error exporting attendance:", e);
-      console.error("[routes] Error stack:", e?.stack);
-      return res.status(500).json({ message: e?.message || "failed to export attendance" });
+      return failExport(res, "attendance", e);
     }
   });
 
   // Generate Side Gradebook Excel at project root mark_s.xlsx
   app.post("/api/export/side-gradebook", async (req, res) => {
     try {
+      validateExport("side-gradebook", req.body);
       const body = req.body as {
         school?: string;
         directorate?: string;
@@ -1523,26 +1528,20 @@ export async function registerRoutes(app: Express): Promise<Server> {
               setCell(worksheet, startRow + idx, numCol, idx + 1);
 
               const grade = gradesByStudentId?.[student.id] ?? {};
-              const coerceMark = (value: unknown) => (typeof value === "number" && Number.isFinite(value) ? value : null);
-
-              const t1Values = [grade.t1Eval1, grade.t1Eval2, grade.t1Eval3, grade.t1Final].map((v) => coerceMark(v));
-              const t2Values = [
-                grade.t2Eval1 ?? grade.eval1,
-                grade.t2Eval2 ?? grade.eval2,
-                grade.t2Eval3 ?? grade.eval3,
-                grade.t2Final ?? grade.final,
-              ].map((v) => coerceMark(v));
+              const asMarks = (values: unknown[]) =>
+                values.map((v) => (typeof v === "number" && Number.isFinite(v) ? v : null));
+              const t1Values = asMarks(term1Marks(grade));
+              const t2Values = asMarks(term2Marks(grade));
 
               const hasT1Marks = t1Values.some((v) => v != null);
               const effectiveT1Values = !hasSecondTermCols && !hasT1Marks ? t2Values : t1Values;
               const effectiveT2Values = hasSecondTermCols ? t2Values : [null, null, null, null];
 
-              const t1Total = effectiveT1Values.reduce<number>((sum, v) => (v != null ? sum + v : sum), 0);
-              const t2Total = effectiveT2Values.reduce<number>((sum, v) => (v != null ? sum + v : sum), 0);
+              const t1Total = partialSum(effectiveT1Values);
+              const t2Total = partialSum(effectiveT2Values);
               const t1Filled = effectiveT1Values.filter((v) => v != null).length;
               const t2Filled = effectiveT2Values.filter((v) => v != null).length;
-              const annualValues = [...effectiveT1Values, ...effectiveT2Values].filter((v) => v != null) as number[];
-              const annualAvg = annualValues.length > 0 ? annualValues.reduce((sum, v) => sum + v, 0) / annualValues.length : null;
+              const annual = annualResult(effectiveT1Values, effectiveT2Values);
               const noteText = typeof grade.note === "string" ? grade.note.trim() : "";
 
               if (t1Eval1Col != null) setCell(worksheet, startRow + idx, t1Eval1Col, effectiveT1Values[0] ?? undefined);
@@ -1557,7 +1556,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
               if (t2FinalCol != null) setCell(worksheet, startRow + idx, t2FinalCol, effectiveT2Values[3] ?? undefined);
               if (t2TotalCol != null) setCell(worksheet, startRow + idx, t2TotalCol, t2Filled > 0 ? t2Total : undefined);
 
-              if (annualCol != null) setCell(worksheet, startRow + idx, annualCol, annualAvg != null ? Number(annualAvg.toFixed(2)) : undefined);
+              if (annualCol != null) setCell(worksheet, startRow + idx, annualCol, annual ?? undefined);
               if (notesCol != null) setCell(worksheet, startRow + idx, notesCol, noteText ? noteText : undefined);
             });
           }
@@ -1568,7 +1567,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
       const filename = `سجلات_العلامات_النهائية_${id}.xlsx`;
       const exportPath = path.resolve(exportsDir, filename);
       await outWorkbook.xlsx.writeFile(exportPath);
-      exportFiles.set(id, exportPath);
+      registerExport(id, exportPath);
       if (user?.id) {
         recordExportForUser(user.id, {
           id,
@@ -1579,12 +1578,13 @@ export async function registerRoutes(app: Express): Promise<Server> {
       }
       return res.json({ ok: true, id, filename });
     } catch (e: any) {
-      return res.status(500).json({ message: e?.message || "failed to export" });
+      return failExport(res, "side-gradebook", e);
     }
   });
 
   app.post("/api/export/performance", async (req, res) => {
     try {
+      validateExport("performance", req.body);
       const body = req.body as {
         teacherName?: string;
         classes: { className: string; divisions: { id: string; division: string; subjects: { id: string; name: string }[] }[] }[];
@@ -1772,7 +1772,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
       const filename = `سجلات_الاداء_والملاحظات_${id}.xlsx`;
       const exportPath = path.resolve(exportsDir, filename);
       await outWorkbook.xlsx.writeFile(exportPath);
-      exportFiles.set(id, exportPath);
+      registerExport(id, exportPath);
       if (user?.id) {
         recordExportForUser(user.id, {
           id,
@@ -1783,120 +1783,21 @@ export async function registerRoutes(app: Express): Promise<Server> {
       }
       return res.json({ ok: true, id, filename });
     } catch (e: any) {
-      return res.status(500).json({ message: e?.message || "failed to export performance" });
+      return failExport(res, "performance", e);
     }
   });
 
-  // Download last generated main gradebook
-  app.get("/api/export/main-gradebook", async (req, res) => {
-    try {
-      const id = (req.query.id as string) || "";
-      const exportPath = exportFiles.get(id);
-      if (!exportPath || !fs.existsSync(exportPath)) {
-        return res.status(404).json({ message: "file not found" });
-      }
-      res.type("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
-      sendExportAndCleanup(res, id, exportPath);
-    } catch (e: any) {
-      res.status(500).json({ message: e?.message || "download failed" });
-    }
-  });
-
-  app.get("/api/export/certificate", async (req, res) => {
-    try {
-      const id = (req.query.id as string) || "";
-      const exportPath = exportFiles.get(id);
-      if (!exportPath || !fs.existsSync(exportPath)) {
-        return res.status(404).json({ message: "file not found" });
-      }
-      res.type("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
-      sendExportAndCleanup(res, id, exportPath);
-    } catch (e: any) {
-      res.status(500).json({ message: e?.message || "download failed" });
-    }
-  });
-
-  app.get("/api/export/lesson-attendance", async (req, res) => {
-    try {
-      const id = (req.query.id as string) || "";
-      const exportPath = exportFiles.get(id);
-      if (!exportPath || !fs.existsSync(exportPath)) {
-        return res.status(404).json({ message: "file not found" });
-      }
-      res.type("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
-      sendExportAndCleanup(res, id, exportPath);
-      return;
-    } catch (e: any) {
-      res.status(500).json({ message: e?.message || "download failed" });
-    }
-  });
-
-  // Download last generated side gradebook
-  app.get("/api/export/side-gradebook", async (req, res) => {
-    try {
-      const id = (req.query.id as string) || "";
-      const exportPath = exportFiles.get(id);
-      if (!exportPath || !fs.existsSync(exportPath)) {
-        return res.status(404).json({ message: "file not found" });
-      }
-      res.type(
-        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-      );
-      sendExportAndCleanup(res, id, exportPath);
-      return;
-    } catch (e: any) {
-      res.status(500).json({ message: e?.message || "download failed" });
-    }
-  });
-
-  // Download last generated performance tracker
-  app.get("/api/export/performance", async (req, res) => {
-    try {
-      const id = (req.query.id as string) || "";
-      const exportPath = exportFiles.get(id);
-      if (!exportPath || !fs.existsSync(exportPath)) {
-        return res.status(404).json({ message: "file not found" });
-      }
-      res.type("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
-      sendExportAndCleanup(res, id, exportPath);
-      return;
-    } catch (e: any) {
-      res.status(500).json({ message: e?.message || "download failed" });
-    }
-  });
-
-  app.get("/api/export/performance-cover", async (req, res) => {
-    try {
-      const id = (req.query.id as string) || "";
-      const exportPath = exportFiles.get(id);
-      if (!exportPath || !fs.existsSync(exportPath)) {
-        return res.status(404).json({ message: "file not found" });
-      }
-      res.type("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
-      sendExportAndCleanup(res, id, exportPath);
-      return;
-    } catch (e: any) {
-      res.status(500).json({ message: e?.message || "download failed" });
-    }
-  });
-
-  app.get("/api/export/attendance", async (req, res) => {
-    try {
-      const id = (req.query.id as string) || "";
-      const exportPath = exportFiles.get(id);
-      if (!exportPath || !fs.existsSync(exportPath)) {
-        return res.status(404).json({ message: "file not found" });
-      }
-      res.type("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
-      sendExportAndCleanup(res, id, exportPath);
-      return;
-    } catch (e: any) {
-      res.status(500).json({ message: e?.message || "download failed" });
-    }
+  const downloadableKinds: ExportKind[] = [
+    "main-gradebook", "certificate", "lesson-attendance", "side-gradebook",
+    "performance", "performance-cover", "attendance",
+  ];
+  downloadableKinds.forEach((kind) => {
+    app.get(`/api/export/${kind}`, (req, res) => sendExport(res, String(req.query.id ?? "")));
   });
 
   app.post("/api/export/schedule", async (req, res) => {
     try {
+      validateExport("schedule", req.body);
       console.log("[routes] Received schedule export request");
       const payload = req.body as ScheduleExportPayload;
       const user = (res.locals as any).user;
@@ -1909,7 +1810,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
       const result = await generateScheduleWorkbook(payload);
       console.log("[routes] Schedule workbook generated successfully:", result.filename);
 
-      exportFiles.set(result.id, result.exportPath);
+      registerExport(result.id, result.exportPath);
       if (user?.id) {
         recordExportForUser(user.id, {
           id: result.id,
@@ -1920,25 +1821,11 @@ export async function registerRoutes(app: Express): Promise<Server> {
       }
       return res.json({ ok: true, id: result.id, filename: result.filename });
     } catch (e: any) {
-      console.error("[routes] Error exporting schedule:", e);
-      return res.status(500).json({ message: e?.message || "failed to export schedule" });
+      return failExport(res, "schedule", e);
     }
   });
 
-  app.get("/api/export/schedule/:id", async (req, res) => {
-    try {
-      const { id } = req.params;
-      const exportPath = exportFiles.get(id);
-      if (!exportPath || !fs.existsSync(exportPath)) {
-        return res.status(404).json({ message: "file not found" });
-      }
-      res.type("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
-      sendExportAndCleanup(res, id, exportPath);
-      return;
-    } catch (e: any) {
-      res.status(500).json({ message: e?.message || "download failed" });
-    }
-  });
+  app.get("/api/export/schedule/:id", (req, res) => sendExport(res, req.params.id));
 
   const httpServer = createServer(app);
 

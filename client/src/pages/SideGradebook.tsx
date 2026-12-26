@@ -4,8 +4,7 @@ import { Button } from "@/components/ui/button";
 import { BadgeCheck, Download, FileSpreadsheet, Printer, ShieldCheck } from "lucide-react";
 import { useToast } from "@/hooks/use-toast";
 import { LoadingOverlay } from "@/components/LoadingOverlay";
-import { AdSlot } from "@/components/ads/AdSlot";
-import { AD_SLOTS } from "@/config/ads";
+import { describeExport, downloadExport, requestExport } from "@/lib/exportFile";
 
 export default function SideGradebook() {
   const { toast } = useToast();
@@ -13,7 +12,6 @@ export default function SideGradebook() {
   const [students, setStudents] = useState<any[]>([]);
   const [loading, setLoading] = useState(false);
   const [showGenerateOverlay, setShowGenerateOverlay] = useState(false);
-  const [generateCountdown, setGenerateCountdown] = useState(0);
 
   useEffect(() => {
     try {
@@ -28,14 +26,6 @@ export default function SideGradebook() {
   }, []);
 
   const [lastId, setLastId] = useState<string | null>(null);
-
-  useEffect(() => {
-    if (!showGenerateOverlay) return;
-    const interval = window.setInterval(() => {
-      setGenerateCountdown((prev) => (prev > 0 ? prev - 1 : 0));
-    }, 1000);
-    return () => window.clearInterval(interval);
-  }, [showGenerateOverlay]);
 
   const buildRequestBody = () => {
     let settings: any = {};
@@ -62,67 +52,33 @@ export default function SideGradebook() {
   const handleGenerate = async () => {
     if (loading) return;
 
-    const WAIT_SECONDS = 10;
-
     try {
       setLoading(true);
-      setGenerateCountdown(WAIT_SECONDS);
       setShowGenerateOverlay(true);
 
-      let exportError: Error | null = null;
-
-      const minDelay = new Promise((resolve) => {
-        window.setTimeout(resolve, WAIT_SECONDS * 1000);
-      });
-
-      const exportTask = (async () => {
-        try {
-          const res = await fetch("/api/export/side-gradebook", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: buildRequestBody(),
-          });
-
-          if (!res.ok) {
-            const message = await res.text();
-            throw new Error(message || "تعذر إنشاء ملف Excel");
-          }
-
-          const data = await res.json();
-          setLastId(data.id || null);
-          toast({ title: "تم إنشاء السجل", description: `تم تجهيز الملف: ${data.filename}` });
-        } catch (error: any) {
-          exportError = error instanceof Error ? error : new Error("تعذر إنشاء ملف Excel");
-        }
-      })();
-
-      await Promise.all([exportTask, minDelay]);
-
-      if (exportError) {
-        throw exportError;
-      }
+      const result = await requestExport("side-gradebook", buildRequestBody());
+      setLastId(result.id);
+      toast({ title: "تم إنشاء السجل", description: describeExport(result) });
     } catch (e: any) {
       toast({ title: "فشل إنشاء الملف", description: e?.message || "تعذر إنشاء ملف Excel", variant: "destructive" });
     } finally {
       setLoading(false);
       setShowGenerateOverlay(false);
-      setGenerateCountdown(0);
     }
   };
 
   const handleDownload = async () => {
+    if (loading) return;
     try {
-      const res = await fetch("/api/export/side-gradebook", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: buildRequestBody(),
-      });
-      if (!res.ok) throw new Error(await res.text());
-      const data = await res.json();
-      const id = data.id;
-      setLastId(id);
-      window.open(`/api/export/side-gradebook?id=${encodeURIComponent(id)}`, "_blank");
-    } catch (_) {}
+      setLoading(true);
+      const result = await requestExport("side-gradebook", buildRequestBody());
+      setLastId(result.id);
+      await downloadExport("side-gradebook", result);
+    } catch (e: any) {
+      toast({ title: "تعذر التنزيل", description: e?.message || "حدث خطأ غير متوقع", variant: "destructive" });
+    } finally {
+      setLoading(false);
+    }
   };
 
   const preview = useMemo(() => {
@@ -136,21 +92,7 @@ export default function SideGradebook() {
 
   return (
     <div className="mx-auto max-w-6xl space-y-8 px-4 sm:px-6" dir="rtl">
-      {showGenerateOverlay && (
-        <LoadingOverlay
-          message={`جارٍ إنشاء ملف السجل... يرجى الانتظار ${generateCountdown > 0 ? `${generateCountdown} ثانية` : "قليلًا"}`}
-        >
-          <div className="space-y-3">
-            <p className="text-sm text-muted-foreground">بدعم من شركائنا الإعلانيين</p>
-            <AdSlot
-              slot={AD_SLOTS.contentInline}
-              className="border-none bg-transparent p-0"
-              showLabel={false}
-              insStyle={{ display: "block", minHeight: "120px" }}
-            />
-          </div>
-        </LoadingOverlay>
-      )}
+      {showGenerateOverlay && <LoadingOverlay message="جارٍ إنشاء ملف السجل..." />}
 
       <section className="rounded-3xl border border-border/60 bg-gradient-to-b from-primary/10 via-background to-background px-5 py-7 shadow-sm sm:px-8 sm:py-8 dark:from-primary/20">
         <div className="flex flex-col gap-6 lg:flex-row lg:items-center lg:justify-between">

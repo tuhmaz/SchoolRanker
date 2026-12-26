@@ -4,8 +4,7 @@ import { Button } from "@/components/ui/button";
 import { FileSpreadsheet, Download, CalendarCheck, ClipboardList, Building2 } from "lucide-react";
 import { useToast } from "@/hooks/use-toast";
 import { LoadingOverlay } from "@/components/LoadingOverlay";
-import { AdSlot } from "@/components/ads/AdSlot";
-import { AD_SLOTS } from "@/config/ads";
+import { describeExport, downloadExport, requestExport, type ExportResult } from "@/lib/exportFile";
 
 interface StoredSettings {
   teacherName?: string;
@@ -172,17 +171,8 @@ export default function MainGradebook() {
   const [settings, setSettings] = useState<StoredSettings | null>(null);
   const [isGenerating, setIsGenerating] = useState(false);
   const [isDownloading, setIsDownloading] = useState(false);
-  const [downloadInfo, setDownloadInfo] = useState<{ id: string; filename?: string } | null>(null);
+  const [downloadInfo, setDownloadInfo] = useState<ExportResult | null>(null);
   const [showGenerateOverlay, setShowGenerateOverlay] = useState(false);
-  const [generateCountdown, setGenerateCountdown] = useState(0);
-
-  useEffect(() => {
-    if (!showGenerateOverlay) return;
-    const interval = window.setInterval(() => {
-      setGenerateCountdown((prev) => (prev > 0 ? prev - 1 : 0));
-    }, 1000);
-    return () => window.clearInterval(interval);
-  }, [showGenerateOverlay]);
 
   useEffect(() => {
     try {
@@ -240,11 +230,8 @@ export default function MainGradebook() {
     }
 
     try {
-      const WAIT_SECONDS = 15;
-
       setIsGenerating(true);
       setDownloadInfo(null);
-      setGenerateCountdown(WAIT_SECONDS);
       setShowGenerateOverlay(true);
       const modeLabel = templatePreference === "lower" ? "(روضة - ثالث)" : templatePreference === "upper" ? "(رابع - ثاني ثانوي)" : "";
       toast({
@@ -252,57 +239,26 @@ export default function MainGradebook() {
         description: modeLabel ? `سيتم إنشاء دفتر العلامات الرئيسي ${modeLabel}` : "سيتم إنشاء دفتر العلامات الرئيسي الآن",
       });
 
-      let exportError: Error | null = null;
+      const result = await requestExport("main-gradebook", JSON.stringify({
+        teacherName: settings?.teacherName,
+        directorate: settings?.directorate,
+        school: settings?.school,
+        town: settings?.town,
+        program: settings?.program,
+        year: settings?.year,
+        isHomeroom: settings?.isHomeroom,
+        homeroomClass: settings?.homeroomClass,
+        templatePreference,
+        classes: settings?.classes ?? [],
+        students: settings?.students ?? [],
+      }));
 
-      const minDelay = new Promise((resolve) => {
-        window.setTimeout(resolve, WAIT_SECONDS * 1000);
-      });
-
-      const exportTask = (async () => {
-        try {
-          const response = await fetch("/api/export/main-gradebook", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              teacherName: settings?.teacherName,
-              directorate: settings?.directorate,
-              school: settings?.school,
-              town: settings?.town,
-              program: settings?.program,
-              year: settings?.year,
-              isHomeroom: settings?.isHomeroom,
-              homeroomClass: settings?.homeroomClass,
-              templatePreference,
-              classes: settings?.classes ?? [],
-              students: settings?.students ?? [],
-            }),
-          });
-
-          if (!response.ok) {
-            const message = await response.text();
-            throw new Error(message || "تعذر إنشاء دفتر العلامات الرئيسي");
-          }
-
-          const data = await response.json();
-          if (!data?.id) {
-            throw new Error("الاستجابة غير صالحة");
-          }
-
-          setDownloadInfo({ id: data.id, filename: data.filename });
-          toast({
-            title: "اكتمل الإنشاء",
-            description: data.filename ? `تم تجهيز الملف: ${data.filename}` : "يمكنك تنزيل الدفتر الآن",
-          });
-        } catch (error: any) {
-          exportError = error instanceof Error ? error : new Error("تعذر إنشاء دفتر العلامات الرئيسي");
-        }
-      })();
-
-      await Promise.all([exportTask, minDelay]);
-
-      if (exportError) {
-        throw exportError;
-      }
+      setDownloadInfo(result);
+      toast(
+        result.warnings?.length
+          ? { title: "اكتمل الدفتر مع تنبيه", description: result.warnings.join("، "), variant: "destructive" }
+          : { title: "اكتمل الإنشاء", description: describeExport(result) },
+      );
     } catch (error: any) {
       toast({
         title: "تعذر إنشاء الدفتر",
@@ -312,7 +268,6 @@ export default function MainGradebook() {
     } finally {
       setIsGenerating(false);
       setShowGenerateOverlay(false);
-      setGenerateCountdown(0);
     }
   };
 
@@ -328,20 +283,8 @@ export default function MainGradebook() {
 
     try {
       setIsDownloading(true);
-      const response = await fetch(`/api/export/main-gradebook?id=${encodeURIComponent(downloadInfo.id)}`);
-      if (!response.ok) {
-        throw new Error("فشل تحميل الملف");
-      }
-
-      const blob = await response.blob();
-      const url = window.URL.createObjectURL(blob);
-      const link = document.createElement("a");
-      link.href = url;
-      link.download = downloadInfo.filename || "دفتر_العلامات_الرئيسي.xlsx";
-      document.body.appendChild(link);
-      link.click();
-      document.body.removeChild(link);
-      window.URL.revokeObjectURL(url);
+      await downloadExport("main-gradebook", downloadInfo);
+      setDownloadInfo(null);
     } catch (error: any) {
       toast({
         title: "تعذر تنزيل الملف",
@@ -355,21 +298,7 @@ export default function MainGradebook() {
 
   return (
     <div className="mx-auto max-w-6xl space-y-8 px-4 pb-12 sm:px-6 lg:px-8" dir="rtl">
-      {showGenerateOverlay && (
-        <LoadingOverlay
-          message={`جاري إنشاء دفتر العلامات الرئيسي... يرجى الانتظار ${generateCountdown > 0 ? `${generateCountdown} ثانية` : "قليلًا"}`}
-        >
-          <div className="space-y-3 text-center">
-            <p className="text-sm text-muted-foreground">بدعم من شركائنا الإعلانيين</p>
-            <AdSlot
-              slot={AD_SLOTS.contentInline}
-              className="border-none bg-transparent p-0"
-              showLabel={false}
-              insStyle={{ display: "block", minHeight: "120px" }}
-            />
-          </div>
-        </LoadingOverlay>
-      )}
+      {showGenerateOverlay && <LoadingOverlay message="جاري إنشاء دفتر العلامات الرئيسي..." />}
 
       <section className="rounded-3xl border border-border/70 bg-muted/30 px-6 py-8 shadow-sm sm:px-8">
         <div className="flex flex-col gap-6 lg:flex-row lg:items-center lg:justify-between">

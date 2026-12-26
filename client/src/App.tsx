@@ -12,6 +12,7 @@ import { Logo } from "@/components/Logo";
 import { Canonical } from "@/components/Canonical";
 import { MetaTags } from "./components/MetaTags";
 import { useAuth } from "@/hooks/useAuth";
+import { AD_SCRIPT_ID, adsAllowedOn } from "@/lib/adPolicy";
 import Home from "@/pages/Home";
 const CombinedSettings = lazy(() => import("@/pages/CombinedSettings"));
 const TeacherAgial = lazy(() => import("@/pages/TeacherAgial"));
@@ -135,6 +136,13 @@ function App() {
 
   const [location] = useLocation();
   const isDashboardRoute = location.startsWith("/dashboard");
+
+  // الانتقال داخل التطبيق لا يزيل سكربت الإعلانات من الذاكرة، فنعيد تحميل الصفحة عند دخول صفحات بيانات الطلبة.
+  useEffect(() => {
+    if (!adsAllowedOn(location) && document.getElementById(AD_SCRIPT_ID)) {
+      window.location.reload();
+    }
+  }, [location]);
   const [sidebarOpen, setSidebarOpen] = useState(() => !isDashboardRoute);
   const lastNonDashboardOpenRef = useRef(true);
 
@@ -225,7 +233,7 @@ function App() {
         name: 'هل بيانات الطلبة آمنة في النظام؟',
         acceptedAnswer: {
           '@type': 'Answer',
-          text: 'نعم، جميع البيانات مخزنة محلياً في متصفحك ولا يتم إرسالها إلى أي خادم خارجي. النظام يحترم خصوصية بيانات الطلبة ويوفر حماية كاملة للمعلومات.',
+          text: 'تُحفظ بيانات الطلبة في متصفحك. عند إنشاء ملف Excel تُرسل البيانات اللازمة إلى خادم خدمتك عبر اتصال مشفر، ويُحذف الملف الناتج بعد تنزيله أو خلال 35 دقيقة تقريباً. وإذا أنشأت حساباً، تُحفظ سجلاتك في قاعدة بيانات الموقع حتى تحذفها.',
         },
       },
       {

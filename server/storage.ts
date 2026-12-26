@@ -9,8 +9,9 @@ import {
   users,
 } from "@shared/schema";
 import { neon } from "@neondatabase/serverless";
-import { asc, eq, sql } from "drizzle-orm";
+import { and, asc, eq, sql } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/neon-http";
+import type { PgDatabase } from "drizzle-orm/pg-core";
 import {
   randomBytes,
   randomUUID,
@@ -20,6 +21,11 @@ import {
 import { promisify } from "node:util";
 
 const scrypt = promisify(scryptCallback);
+
+export type Database = PgDatabase<any, any, any>;
+export type RecordsMutator = (data: TeacherRecordsData) => TeacherRecordsData;
+
+const emptyRecords = (): TeacherRecordsData => ({ students: [], classes: [] });
 
 export type CreateUserInput = {
   username: string;
@@ -54,7 +60,8 @@ export interface IStorage {
   listUsers(): Promise<User[]>;
   createUser(input: CreateUserInput): Promise<User>;
   getTeacherRecords(userId: string): Promise<TeacherRecord | undefined>;
-  upsertTeacherRecords(userId: string, data: TeacherRecordsData): Promise<TeacherRecord>;
+  /** يقرأ السجل ويعدله ويحفظه دون أن يمحو تعديلًا متزامنًا من جهاز آخر. */
+  updateTeacherRecords(userId: string, mutate: RecordsMutator): Promise<TeacherRecord>;
   clearTeacherRecords(userId: string): Promise<void>;
 }
 
@@ -142,9 +149,10 @@ export class MemStorage implements IStorage {
     return this.teacherRecordsByUserId.get(userId);
   }
 
-  async upsertTeacherRecords(userId: string, data: TeacherRecordsData): Promise<TeacherRecord> {
+  async updateTeacherRecords(userId: string, mutate: RecordsMutator): Promise<TeacherRecord> {
     const now = new Date();
     const existing = this.teacherRecordsByUserId.get(userId);
+    const data = mutate(existing ? structuredClone(existing.data) : emptyRecords());
     const record: TeacherRecord = {
       userId,
       data,
@@ -161,12 +169,7 @@ export class MemStorage implements IStorage {
 }
 
 export class DbStorage implements IStorage {
-  private db: ReturnType<typeof drizzle>;
-
-  constructor(databaseUrl: string) {
-    const sqlClient = neon(databaseUrl);
-    this.db = drizzle(sqlClient);
-  }
+  constructor(private db: Database) {}
 
   async getUser(id: string): Promise<User | undefined> {
     const rows = await this.db.select().from(users).where(eq(users.id, id)).limit(1);
@@ -254,19 +257,26 @@ export class DbStorage implements IStorage {
     return rows[0];
   }
 
-  async upsertTeacherRecords(userId: string, data: TeacherRecordsData): Promise<TeacherRecord> {
-    const rows = await this.db
-      .insert(teacherRecords)
-      .values({ userId, data })
-      .onConflictDoUpdate({
-        target: teacherRecords.userId,
-        set: {
-          data,
-          updatedAt: sql`now()`,
-        },
-      })
-      .returning();
-    return rows[0]!;
+  async updateTeacherRecords(userId: string, mutate: RecordsMutator): Promise<TeacherRecord> {
+    // xmin يتغير مع كل كتابة، فإذا سبقنا حفظ آخر لا يُحدَّث أي صف ونعيد المحاولة على النسخة الجديدة.
+    for (let attempt = 0; attempt < 10; attempt++) {
+      const [current] = await this.db
+        .select({ data: teacherRecords.data, version: sql<string>`${teacherRecords}.xmin::text` })
+        .from(teacherRecords)
+        .where(eq(teacherRecords.userId, userId))
+        .limit(1);
+      const data = mutate(current?.data ?? emptyRecords());
+
+      const rows = current
+        ? await this.db
+            .update(teacherRecords)
+            .set({ data, updatedAt: sql`now()` })
+            .where(and(eq(teacherRecords.userId, userId), sql`${teacherRecords}.xmin::text = ${current.version}`))
+            .returning()
+        : await this.db.insert(teacherRecords).values({ userId, data }).onConflictDoNothing().returning();
+      if (rows[0]) return rows[0];
+    }
+    throw new Error("تعذر الحفظ بسبب تعديلات متزامنة. حاول مرة أخرى.");
   }
 
   async clearTeacherRecords(userId: string): Promise<void> {
@@ -279,6 +289,8 @@ if (runtimeEnv === "production" && !process.env.DATABASE_URL) {
   throw new Error("DATABASE_URL is required in production");
 }
 
-export const storage: IStorage = process.env.DATABASE_URL
-  ? new DbStorage(process.env.DATABASE_URL)
-  : new MemStorage();
+export const database: Database | null = process.env.DATABASE_URL
+  ? (drizzle(neon(process.env.DATABASE_URL)) as unknown as Database)
+  : null;
+
+export const storage: IStorage = database ? new DbStorage(database) : new MemStorage();

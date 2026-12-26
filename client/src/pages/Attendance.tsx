@@ -10,8 +10,6 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { ArrowRight, Download, Loader2, Printer } from "lucide-react";
 import { useToast } from "@/hooks/use-toast";
 import { AttendanceStatus } from "@/types/attendance";
-import { AdSlot } from "@/components/ads/AdSlot";
-import { AD_SLOTS } from "@/config/ads";
 import { cn } from "@/lib/utils";
 import { useAuth } from "@/hooks/useAuth";
 import { useQuery } from "@tanstack/react-query";
@@ -1138,7 +1136,6 @@ export default function Attendance() {
             </CardContent>
           </Card>
 
-          <AdSlot slot={AD_SLOTS.contentInline} className="mx-auto w-full max-w-4xl" skeleton />
         </>
       ) : null}
 
@@ -1462,7 +1459,6 @@ export default function Attendance() {
         </CardContent>
       </Card>
 
-      {!isDashboardContext ? <AdSlot slot={AD_SLOTS.footer} className="mx-auto w-full max-w-4xl" format="horizontal" skeleton /> : null}
     </div>
   );
 }
