@@ -11,6 +11,8 @@ import { apiRequest, getQueryFn, queryClient } from "@/lib/queryClient";
 import { ArrowRight, BadgeCheck, Clock, Download, FileCheck, FileSpreadsheet, Loader2, Printer, Save, ShieldCheck } from "lucide-react";
 import { useToast } from "@/hooks/use-toast";
 import { LoadingOverlay } from "@/components/LoadingOverlay";
+import { describeExport, downloadExport, requestExport } from "@/lib/exportFile";
+import { annualResult, needsThirdMark, partialSum, TERM_MAX, termTotal } from "@shared/grades";
 
 type Student = { id: string; name: string; class: string; division: string };
 type ClassGroup = { className: string; divisions: Array<{ id: string; division: string; subjects?: Array<{ id: string; name: string }> }> };
@@ -491,19 +493,6 @@ export default function DashboardMainGradebook() {
     });
   };
 
-  const requestExport = async () => {
-    const res = await fetch("/api/export/main-gradebook", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: buildExportRequestBody(),
-    });
-    if (!res.ok) {
-      const message = await res.text();
-      throw new Error(message || "تعذر إنشاء ملف التصدير");
-    }
-    return res.json();
-  };
-
   const handleGenerate = async () => {
     if (isExporting) return;
     if (!settings || classes.length === 0 || students.length === 0) {
@@ -518,10 +507,10 @@ export default function DashboardMainGradebook() {
     setIsExporting(true);
     setShowExportOverlay(true);
     try {
-      const data = await requestExport();
+      const data = await requestExport("main-gradebook", buildExportRequestBody());
       const id = String(data.id || "");
       setLastExportId(id || null);
-      toast({ title: "تم إنشاء الدفتر", description: `تم تجهيز الملف: ${data.filename ?? ""}`.trim(), variant: "success" });
+      toast({ title: "تم إنشاء الدفتر", description: [describeExport(data), ...(data.warnings ?? [])].join("، "), variant: "success" });
     } catch (e: any) {
       toast({ title: "فشل إنشاء الملف", description: String(e?.message ?? "تعذر إنشاء ملف التصدير"), variant: "destructive" });
     } finally {
@@ -544,11 +533,12 @@ export default function DashboardMainGradebook() {
     setIsExporting(true);
     setShowExportOverlay(true);
     try {
-      const data = await requestExport();
+      const data = await requestExport("main-gradebook", buildExportRequestBody());
       const id = String(data.id || "");
       setLastExportId(id || null);
-      if (id) {
-        window.open(`/api/export/main-gradebook?id=${encodeURIComponent(id)}`, "_blank");
+      await downloadExport("main-gradebook", data);
+      if (data.warnings?.length) {
+        toast({ title: "تنبيه", description: data.warnings.join("، "), variant: "destructive" });
       }
     } catch (e: any) {
       toast({ title: "تعذر التنزيل", description: String(e?.message ?? "حدث خطأ غير متوقع"), variant: "destructive" });
@@ -850,12 +840,14 @@ export default function DashboardMainGradebook() {
                             const g = activeGrades[s.id] ?? {};
                             const t1 = [g.t1Eval1, g.t1Eval2, g.t1Eval3, g.t1Eval4].map((v) => normalizeGradeValue(v));
                             const t2 = [g.t2Eval1, g.t2Eval2, g.t2Eval3, g.t2Eval4].map((v) => normalizeGradeValue(v));
-                            const t1Result =
-                              t1.every((v) => v != null) ? Math.max(0, Math.min(100, t1.reduce((sum, v) => sum + (v ?? 0), 0))) : null;
-                            const t2Result =
-                              t2.every((v) => v != null) ? Math.max(0, Math.min(100, t2.reduce((sum, v) => sum + (v ?? 0), 0))) : null;
-                            const annual =
-                              t1Result != null && t2Result != null ? Math.max(0, Math.min(100, Math.round((t1Result + t2Result) / 2))) : null;
+                            const thirdMark = needsThirdMark(selectedClassName, settings?.year);
+                            const t1Sum = partialSum(t1);
+                            const t2Sum = partialSum(t2);
+                            const t1Result = t1Sum > TERM_MAX ? t1Sum : termTotal(t1, thirdMark);
+                            const t2Result = t2Sum > TERM_MAX ? t2Sum : termTotal(t2, thirdMark);
+                            const annual = t1Sum > TERM_MAX || t2Sum > TERM_MAX ? null : annualResult(t1, t2, thirdMark);
+                            const totalClass = (sum: number) =>
+                              `border border-border/60 px-3 py-2 text-center text-xs ${sum > TERM_MAX ? "bg-destructive/10 font-bold text-destructive" : "text-muted-foreground"}`;
 
                             return (
                               <tr key={s.id} className="bg-white dark:bg-background">
@@ -873,7 +865,7 @@ export default function DashboardMainGradebook() {
                                 <td className="border border-border/60 px-3 py-2">
                                   <Input value={g.t1Eval4 ?? ""} onChange={(e) => updateGrade(s.id, { t1Eval4: parseMark(e.target.value) })} type="number" inputMode="numeric" min={0} max={100} />
                                 </td>
-                                <td className="border border-border/60 px-3 py-2 text-center text-xs text-muted-foreground">{t1Result != null ? t1Result : "—"}</td>
+                                <td className={totalClass(t1Sum)} title={t1Sum > TERM_MAX ? "المجموع يتجاوز 100" : undefined}>{t1Result != null ? t1Result : "—"}</td>
                                 <td className="border border-border/60 px-3 py-2">
                                   <Input value={g.t2Eval1 ?? ""} onChange={(e) => updateGrade(s.id, { t2Eval1: parseMark(e.target.value) })} type="number" inputMode="numeric" min={0} max={100} />
                                 </td>
@@ -886,7 +878,7 @@ export default function DashboardMainGradebook() {
                                 <td className="border border-border/60 px-3 py-2">
                                   <Input value={g.t2Eval4 ?? ""} onChange={(e) => updateGrade(s.id, { t2Eval4: parseMark(e.target.value) })} type="number" inputMode="numeric" min={0} max={100} />
                                 </td>
-                                <td className="border border-border/60 px-3 py-2 text-center text-xs text-muted-foreground">{t2Result != null ? t2Result : "—"}</td>
+                                <td className={totalClass(t2Sum)} title={t2Sum > TERM_MAX ? "المجموع يتجاوز 100" : undefined}>{t2Result != null ? t2Result : "—"}</td>
                                 <td className="border border-border/60 px-3 py-2 text-center text-xs text-muted-foreground">{annual != null ? annual : "—"}</td>
                               </tr>
                             );

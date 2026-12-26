@@ -4,6 +4,9 @@ import { dirname } from "path";
 import fs from "fs";
 import ExcelJS from "exceljs";
 import { nanoid } from "nanoid";
+import { ExportInputError } from "./exportValidation";
+import { extractGradeLevel, isLowerLevelClassName, normalizeArabicDigits, normalizeClassName } from "@shared/gradeLevel";
+import { annualResult, needsThirdMark, termTotal } from "@shared/grades";
 
 export interface StudentRecord {
   id?: string;
@@ -78,126 +81,6 @@ interface WorksheetPosition {
   c: number;
   exportPath: string;
 }
-
-const ARABIC_DIGIT_MAP: Record<string, string> = {
-  "\u0660": "0",
-  "\u0661": "1",
-  "\u0662": "2",
-  "\u0663": "3",
-  "\u0664": "4",
-  "\u0665": "5",
-  "\u0666": "6",
-  "\u0667": "7",
-  "\u0668": "8",
-  "\u0669": "9",
-};
-
-const normalizeArabicDigits = (value: string): string => {
-  return value.replace(/[\u0660-\u0669]/g, (digit) => ARABIC_DIGIT_MAP[digit] ?? digit);
-};
-
-// ترتيب الكلمات المفتاحية من الأطول للأقصر لتجنب التطابقات الجزئية
-// مثلاً: "ثاني ثانوي" يجب أن يُفحص قبل "ثاني" لتجنب الخلط بين الصف الثاني والثاني ثانوي
-const GRADE_KEYWORDS: Array<{ grade: number; keywords: string[] }> = [
-  { grade: 12, keywords: ["ثاني ثانوي", "الثاني ثانوي", "ثاني عشر", "الثاني عشر", "الصف الثاني عشر", "صف ثاني ثانوي", "12"] },
-  { grade: 11, keywords: ["اول ثانوي", "الاول ثانوي", "حادي عشر", "الحادي عشر", "الصف الحادي عشر", "صف اول ثانوي", "11"] },
-  { grade: 10, keywords: ["العاشر", "عاشر", "الصف العاشر", "صف عاشر", "10"] },
-  { grade: 9, keywords: ["التاسع", "تاسع", "الصف التاسع", "صف تاسع", "9"] },
-  { grade: 8, keywords: ["الثامن", "ثامن", "الصف الثامن", "صف ثامن", "8"] },
-  { grade: 7, keywords: ["السابع", "سابع", "الصف السابع", "صف سابع", "7"] },
-  { grade: 6, keywords: ["السادس", "سادس", "الصف السادس", "صف سادس", "6"] },
-  { grade: 5, keywords: ["الخامس", "خامس", "الصف الخامس", "صف خامس", "5"] },
-  { grade: 4, keywords: ["الرابع", "رابع", "الصف الرابع", "صف رابع", "4"] },
-  { grade: 3, keywords: ["الثالث", "ثالث", "الصف الثالث", "صف ثالث", "3"] },
-  { grade: 2, keywords: ["الثاني", "ثاني", "الصف الثاني", "صف ثاني", "2"] },
-  { grade: 1, keywords: ["الاول", "اول", "الصف الاول", "صف اول", "1"] },
-  { grade: 0, keywords: ["روضة", "رياض الاطفال", "الروضة", "صف روضة", "kg2", "kg 2", "kg", "kg1", "0"] },
-];
-
-const normalizeClassName = (className: string): string => {
-  return className
-    .toLowerCase()
-    .replace(/[\u0660-\u0669]/g, (digit) => ARABIC_DIGIT_MAP[digit] ?? digit)
-    .replace(/[أإآ]/g, "ا")
-    .replace(/ة/g, "ه")
-    .replace(/[^a-z0-9\u0600-\u06FF\s]+/g, " ")
-    .replace(/\s+/g, " ")
-    .trim();
-};
-
-const extractGradeLevel = (className?: string): number | null => {
-  if (!className) return null;
-  const normalized = normalizeClassName(className);
-  if (!normalized) return null;
-
-  // البحث عن الكلمات المفتاحية من الأطول للأقصر لتجنب التطابقات الجزئية
-  // مثلاً: "ثاني ثانوي" يجب مطابقته قبل "ثاني" فقط
-  for (const { grade, keywords } of GRADE_KEYWORDS) {
-    // ترتيب الكلمات المفتاحية حسب الطول (الأطول أولاً)
-    const sortedKeywords = keywords.slice().sort((a, b) => b.length - a.length);
-
-    for (const keyword of sortedKeywords) {
-      if (normalized.includes(keyword)) {
-        return grade;
-      }
-    }
-  }
-
-  // إذا لم نجد تطابق، نحاول استخراج الرقم
-  const digitMatch = normalized.match(/\b(1[0-2]|[0-9])\b/);
-  if (digitMatch) {
-    const parsed = Number.parseInt(digitMatch[1], 10);
-    if (Number.isFinite(parsed)) {
-      return parsed;
-    }
-  }
-
-  return null;
-};
-
-const LOWER_LEVEL_KEYWORDS = [
-  "روضه",
-  "روضة",
-  "رياضالاطفال",
-  "رياضالاطفال",
-  "kg",
-  "كيجي",
-  "تمهيدي",
-];
-
-const LOWER_ELEMENTARY_KEYWORDS = [
-  "الاول",
-  "اول",
-  "الثاني",
-  "ثاني",
-  "الثالث",
-  "ثالث",
-];
-
-const isLowerLevelClassName = (className?: string): boolean => {
-  if (!className) return false;
-  const normalized = normalizeClassName(className).replace(/\s+/g, '');
-  if (!normalized) return false;
-
-  if (LOWER_LEVEL_KEYWORDS.some((keyword) => normalized.includes(keyword))) {
-    return true;
-  }
-
-  if (
-    LOWER_ELEMENTARY_KEYWORDS.some(
-      (keyword) => normalized.includes(keyword) && !normalized.includes('ثانوي'),
-    )
-  ) {
-    return true;
-  }
-
-  const digitMatch = normalized.match(/\b(0|1|2|3)\b/);
-  if (digitMatch && !normalized.includes('ثانوي')) {
-    return true;
-  }
-
-  return false;
-};
 
 const selectTemplateFilename = (classes: ClassRecord[]): string => {
   const totalClasses = classes.length;
@@ -430,11 +313,26 @@ const preserveTemplateSettings = (templateWorkbook: ExcelJS.Workbook, outputWork
   }
 };
 
-export interface MainGradebookResult {
+export interface MainGradebookPart {
   id: string;
   filename: string;
   exportPath: string;
 }
+
+export interface MainGradebookResult {
+  /** ملف واحد عادة، وأكثر إذا لم تتسع صفحات القالب لكل المواد. */
+  parts: MainGradebookPart[];
+  warnings: string[];
+}
+
+interface GradebookSection {
+  className: string;
+  division: string;
+  subject: string;
+  students: StudentRecord[];
+}
+
+const STUDENTS_PER_PAGE = 25;
 
 export async function generateMainGradebook(payload: MainGradebookPayload): Promise<MainGradebookResult> {
   if (!payload || !Array.isArray(payload.classes) || !Array.isArray(payload.students)) {
@@ -510,7 +408,7 @@ export async function generateMainGradebook(payload: MainGradebookPayload): Prom
     });
   }
   if (classes.length === 0) {
-    throw new Error("لا توجد صفوف مناسبة للخيار المحدد");
+    throw new ExportInputError("لا توجد صفوف مناسبة للخيار المحدد");
   }
 
   const classNameLookup = new Map<string, string>();
@@ -550,7 +448,7 @@ export async function generateMainGradebook(payload: MainGradebookPayload): Prom
   });
 
   if (students.length === 0) {
-    throw new Error("لا توجد بيانات طلبة مناسبة للخيار المحدد");
+    throw new ExportInputError("لا توجد بيانات طلبة مناسبة للخيار المحدد");
   }
 
   const projectRoot = path.resolve(getCurrentDir(), "..");
@@ -577,15 +475,6 @@ export async function generateMainGradebook(payload: MainGradebookPayload): Prom
   const exportsDir = path.resolve(projectRoot, "exports");
   await fs.promises.mkdir(exportsDir, { recursive: true });
 
-  const workbook = new ExcelJS.Workbook();
-  await workbook.xlsx.readFile(templatePath);
-
-  const mainSheet = workbook.worksheets[0];
-  if (!mainSheet) {
-    throw new Error("تعذر قراءة ورقة العمل الرئيسية من القالب");
-  }
-
-  const SUBJECT_LABEL_COLUMN = 12; // Column "L"
   const SUBJECT_VALUE_COLUMN = 15; // Column "O" adjacent to merged label area
   const term1Columns = { e1: "D", e2: "E", e3: "F", e4: "G", result: "H" };
   const term2Columns = { e1: "L", e2: "M", e3: "N", e4: "O", result: "P", annual: "Q", completion: "R" };
@@ -597,209 +486,258 @@ export async function generateMainGradebook(payload: MainGradebookPayload): Prom
     .forEach((student) => {
       const normalized = normalizeClassName(student.class || "");
       const canonicalClassName = classNameLookup.get(normalized) ?? student.class;
-      const key = `${canonicalClassName || ""}|||${student.division || ""}`;
+      const key = `${canonicalClassName || ""}|||${String(student.division || "").trim()}`;
       const list = studentsByClassDivision.get(key) ?? [];
       list.push(student);
       studentsByClassDivision.set(key, list);
     });
 
-  // جمع كل المراجع من جميع الشيتات (بما في ذلك المكررات)
-  const allRefsArray: Array<{ refNumber: number; sheet: ExcelJS.Worksheet; row: number }> = [];
-  const sheetsToSearch = [workbook.worksheets[0], workbook.worksheets[1]];
-
-  sheetsToSearch.forEach((sheet) => {
-    if (!sheet) return;
-    // زيادة الحد الأقصى للبحث ليشمل جميع صفوف القالب
-    const maxRows = Math.max(sheet.rowCount, sheet.actualRowCount ?? 0, 3200);
-
-    for (let row = 1; row <= maxRows; row++) {
-      for (const column of ["J", "K"]) {
-        const numericValue = getNumericCellValue(sheet.getCell(`${column}${row}`));
-        if (numericValue != null) {
-          allRefsArray.push({ refNumber: numericValue, sheet, row });
-        }
-      }
-    }
-  });
-
-  if (allRefsArray.length === 0) {
-    sheetsToSearch.forEach((sheet) => {
-      collectHeaderReferenceNumbers(sheet, allRefsArray);
-    });
-  }
-  if (allRefsArray.length === 0) {
-    throw new Error("تعذر العثور على أرقام المراجع داخل القالب");
-  }
-
-  // إزالة المكررات: نحتفظ بأول ظهور لكل رقم مرجع فريد
-  const uniqueRefs = new Map<number, typeof allRefsArray[0]>();
-  allRefsArray.forEach(ref => {
-    if (!uniqueRefs.has(ref.refNumber)) {
-      uniqueRefs.set(ref.refNumber, ref);
-    }
-  });
-
-  // ترتيب حسب رقم المرجع، وعند التساوي حسب الشيت ثم الصف
-  const sortedUniqueRefs = Array.from(uniqueRefs.values()).sort((a, b) => {
-    // أولاً: حسب رقم المرجع
-    const refCompare = a.refNumber - b.refNumber;
-    if (refCompare !== 0) return refCompare;
-    // ثانياً: حسب اسم الشيت (في حالة المكررات النادرة)
-    const sheetCompare = a.sheet.name.localeCompare(b.sheet.name);
-    if (sheetCompare !== 0) return sheetCompare;
-    // ثالثاً: حسب رقم الصف
-    return a.row - b.row;
-  });
-
-  // إنشاء refMap باستخدام أرقام المراجع الفعلية
-  const refMap = new Map<number, { sheet: ExcelJS.Worksheet; row: number }>();
-  sortedUniqueRefs.forEach((ref) => {
-    refMap.set(ref.refNumber, { sheet: ref.sheet, row: ref.row });
-  });
-
-  const sortedRefs = Array.from(refMap.keys()).sort((a, b) => a - b);
-
-  let lastUsedRefIndex = -1;
-
-  const findNextAvailableRef = (): number | null => {
-    // البحث البسيط والمباشر: الانتقال إلى المرجع التالي في الترتيب التسلسلي
-    if (lastUsedRefIndex + 1 < sortedRefs.length) {
-      lastUsedRefIndex++;
-      return sortedRefs[lastUsedRefIndex];
-    } else {
-      return null;
-    }
-  };
-
+  // كل قسم = صف + شعبة + مادة، ويحتاج صفحة طلبة وصفحة مادة لكل 25 طالبًا
+  const sections: GradebookSection[] = [];
+  const warnings: string[] = [];
   for (const group of classes) {
     for (const division of group.divisions || []) {
+      const className = group.className || "";
+      const divisionName = String(division.division || "").trim();
+      const studentKey = `${className}|||${divisionName}`;
+      const classStudents = studentsByClassDivision.get(studentKey) ?? [];
+      studentsByClassDivision.delete(studentKey);
       const subjects = (division.subjects || [])
         .map((subject) => subject?.name?.trim())
         .filter((name): name is string => !!name && name.length > 0);
 
-      if (subjects.length === 0) {
-        continue;
+      if (classStudents.length > 0 && subjects.length === 0) {
+        warnings.push(`${className} - ${divisionName}: لا توجد مواد، فلم يظهر ${classStudents.length} طالبًا في الدفتر`);
       }
+      if (classStudents.length === 0) continue;
+      subjects.forEach((subject) =>
+        sections.push({ className, division: divisionName, subject, students: classStudents }),
+      );
+    }
+  }
+  studentsByClassDivision.forEach((left, key) => {
+    warnings.push(`${key.replace("|||", " - ")}: الشعبة غير موجودة في التجهيزات، فلم يظهر ${left.length} طالبًا في الدفتر`);
+  });
+  if (sections.length === 0) {
+    throw new ExportInputError(warnings[0] ?? "لا توجد مواد أو طلبة لإنشاء الدفتر");
+  }
 
-      const studentKey = `${group.className || ""}|||${division.division || ""}`;
-      const classStudents = studentsByClassDivision.get(studentKey) ?? [];
-      if (classStudents.length === 0) {
-        continue;
-      }
+  const openTemplate = async () => {
+    const workbook = new ExcelJS.Workbook();
+    await workbook.xlsx.readFile(templatePath);
 
-      for (const subjectName of subjects) {
+    const mainSheet = workbook.worksheets[0];
+    if (!mainSheet) {
+      throw new Error("تعذر قراءة ورقة العمل الرئيسية من القالب");
+    }
 
-        const groupKey = buildGroupKey(group.className, division.division, subjectName);
-        const groupEntry = payload.gradebook?.byGroup?.[groupKey];
-        const gradesByStudentId = groupEntry?.gradesByStudentId ?? {};
+    // جمع كل المراجع من جميع الشيتات (بما في ذلك المكررات)
+    const allRefsArray: Array<{ refNumber: number; sheet: ExcelJS.Worksheet; row: number }> = [];
+    const sheetsToSearch = [workbook.worksheets[0], workbook.worksheets[1]];
 
-        let remainingStudents = [...classStudents];
-        let studentIndex = 0;
+    sheetsToSearch.forEach((sheet) => {
+      if (!sheet) return;
+      // زيادة الحد الأقصى للبحث ليشمل جميع صفوف القالب
+      const maxRows = Math.max(sheet.rowCount, sheet.actualRowCount ?? 0, 3200);
 
-        while (remainingStudents.length > 0) {
-          // أخذ المرجع التالي المتاح للطلاب
-          const studentsRef = findNextAvailableRef();
-          if (studentsRef === null) {
-            break;
-          }
-
-          const studentsSlot = refMap.get(studentsRef);
-          if (!studentsSlot) {
-            throw new Error(`تعذر تحديد الصفحة ذات الرقم المرجعي ${studentsRef}`);
-          }
-
-          // كتابة الطلاب
-          const { sheet, row } = studentsSlot;
-
-          const classLabel = `الصف : ${group.className ?? ""}`.trim();
-          const divisionLabel = `الشعبة (${division.division ?? ""})`;
-          const headerRow = row + 1;
-
-          setCellPreserveStyle(sheet, `D${headerRow}`, classLabel);
-          setCellPreserveStyle(sheet, `I${headerRow}`, divisionLabel);
-
-          const studentsForPage = remainingStudents.splice(0, 25);
-          const studentStartRow = headerRow + 5;
-
-          studentsForPage.forEach((student, index) => {
-            const name = student.name;
-            const studentId = student.id;
-            const row = studentStartRow + index;
-            setCellPreserveStyle(sheet, `A${studentStartRow + index}`, studentIndex + index + 1);
-            setCellPreserveStyle(sheet, `B${studentStartRow + index}`, name);
-
-            if (studentId) {
-              const grades = gradesByStudentId[studentId] ?? {};
-              const t1Eval1 = coerceMark((grades as any).t1Eval1);
-              const t1Eval2 = coerceMark((grades as any).t1Eval2);
-              const t1Eval3 = coerceMark((grades as any).t1Eval3);
-              const t1Eval4 = coerceMark((grades as any).t1Eval4);
-              const t2Eval1 = coerceMark((grades as any).t2Eval1 ?? (grades as any).eval1);
-              const t2Eval2 = coerceMark((grades as any).t2Eval2 ?? (grades as any).eval2);
-              const t2Eval3 = coerceMark((grades as any).t2Eval3 ?? (grades as any).eval3);
-              const t2Eval4 = coerceMark((grades as any).t2Eval4 ?? (grades as any).final);
-              const completion = coerceMark((grades as any).completion);
-
-              if (t1Eval1 != null) setCellPreserveStyle(sheet, `${term1Columns.e1}${row}`, t1Eval1);
-              if (t1Eval2 != null) setCellPreserveStyle(sheet, `${term1Columns.e2}${row}`, t1Eval2);
-              if (t1Eval3 != null) setCellPreserveStyle(sheet, `${term1Columns.e3}${row}`, t1Eval3);
-              if (t1Eval4 != null) setCellPreserveStyle(sheet, `${term1Columns.e4}${row}`, t1Eval4);
-              if (t2Eval1 != null) setCellPreserveStyle(sheet, `${term2Columns.e1}${row}`, t2Eval1);
-              if (t2Eval2 != null) setCellPreserveStyle(sheet, `${term2Columns.e2}${row}`, t2Eval2);
-              if (t2Eval3 != null) setCellPreserveStyle(sheet, `${term2Columns.e3}${row}`, t2Eval3);
-              if (t2Eval4 != null) setCellPreserveStyle(sheet, `${term2Columns.e4}${row}`, t2Eval4);
-              if (completion != null) setCellPreserveStyle(sheet, `${term2Columns.completion}${row}`, completion);
-
-              const t1All = [t1Eval1, t1Eval2, t1Eval3, t1Eval4];
-              const t2All = [t2Eval1, t2Eval2, t2Eval3, t2Eval4];
-              const t1Result = t1All.every((v) => typeof v === "number") ? coerceMark(t1All.reduce((acc, v) => acc + (v ?? 0), 0)) : null;
-              const t2Result = t2All.every((v) => typeof v === "number") ? coerceMark(t2All.reduce((acc, v) => acc + (v ?? 0), 0)) : null;
-              const annual = t1Result != null && t2Result != null ? coerceMark(Math.round((t1Result + t2Result) / 2)) : null;
-
-              if (t1Result != null) {
-                const cell = sheet.getCell(`${term1Columns.result}${row}`);
-                if (shouldOverwriteComputedCell(cell)) setCellPreserveStyle(sheet, cell.address, t1Result);
-              }
-              if (t2Result != null) {
-                const cell = sheet.getCell(`${term2Columns.result}${row}`);
-                if (shouldOverwriteComputedCell(cell)) setCellPreserveStyle(sheet, cell.address, t2Result);
-              }
-              if (annual != null) {
-                const cell = sheet.getCell(`${term2Columns.annual}${row}`);
-                if (shouldOverwriteComputedCell(cell)) setCellPreserveStyle(sheet, cell.address, annual);
-              }
-            }
-          });
-
-          studentIndex += studentsForPage.length;
-
-          // أخذ المرجع التالي المتاح للمادة الدراسية
-          const subjectRef = findNextAvailableRef();
-          if (subjectRef === null) {
-            break;
-          }
-
-          const subjectSlot = refMap.get(subjectRef);
-          if (subjectSlot) {
-            const subjectHeaderRow = subjectSlot.row + 1;
-            const subjectDisplay = `المادة الدراسية : ${subjectName}`;
-            setCellPreserveStyle(subjectSlot.sheet, [subjectHeaderRow, SUBJECT_VALUE_COLUMN], subjectDisplay);
+      for (let row = 1; row <= maxRows; row++) {
+        for (const column of ["J", "K"]) {
+          const numericValue = getNumericCellValue(sheet.getCell(`${column}${row}`));
+          if (numericValue != null) {
+            allRefsArray.push({ refNumber: numericValue, sheet, row });
           }
         }
       }
+    });
+
+    if (allRefsArray.length === 0) {
+      sheetsToSearch.forEach((sheet) => {
+        collectHeaderReferenceNumbers(sheet, allRefsArray);
+      });
     }
+    if (allRefsArray.length === 0) {
+      throw new Error("تعذر العثور على أرقام المراجع داخل القالب");
+    }
+
+    // إزالة المكررات: نحتفظ بأول ظهور لكل رقم مرجع فريد
+    const uniqueRefs = new Map<number, typeof allRefsArray[0]>();
+    allRefsArray.forEach(ref => {
+      if (!uniqueRefs.has(ref.refNumber)) {
+        uniqueRefs.set(ref.refNumber, ref);
+      }
+    });
+
+    // ترتيب حسب رقم المرجع، وعند التساوي حسب الشيت ثم الصف
+    const sortedUniqueRefs = Array.from(uniqueRefs.values()).sort((a, b) => {
+      // أولاً: حسب رقم المرجع
+      const refCompare = a.refNumber - b.refNumber;
+      if (refCompare !== 0) return refCompare;
+      // ثانياً: حسب اسم الشيت (في حالة المكررات النادرة)
+      const sheetCompare = a.sheet.name.localeCompare(b.sheet.name);
+      if (sheetCompare !== 0) return sheetCompare;
+      // ثالثاً: حسب رقم الصف
+      return a.row - b.row;
+    });
+
+    // إنشاء refMap باستخدام أرقام المراجع الفعلية
+    const refMap = new Map<number, { sheet: ExcelJS.Worksheet; row: number }>();
+    sortedUniqueRefs.forEach((ref) => {
+      refMap.set(ref.refNumber, { sheet: ref.sheet, row: ref.row });
+    });
+
+    const sortedRefs = Array.from(refMap.keys()).sort((a, b) => a - b);
+
+    return { workbook, refMap, sortedRefs };
+  };
+
+  // توزيع الأقسام على ملفات حسب سعة القالب، دون تقسيم المادة الواحدة بين ملفين
+  const capacity = Math.floor((await openTemplate()).sortedRefs.length / 2);
+  const volumes: GradebookSection[][] = [];
+  let usedPages = Number.POSITIVE_INFINITY;
+  for (const section of sections) {
+    const pages = Math.ceil(section.students.length / STUDENTS_PER_PAGE);
+    if (pages > capacity) {
+      throw new ExportInputError(`عدد طلبة ${section.className} - ${section.division} أكبر من سعة القالب`);
+    }
+    if (usedPages + pages > capacity) {
+      volumes.push([]);
+      usedPages = 0;
+    }
+    volumes[volumes.length - 1].push(section);
+    usedPages += pages;
   }
 
-  const id = nanoid(10);
-  const filename = `دفتر_العلامات_الرئيسي_${id}.xlsx`;
-  const exportPath = path.resolve(exportsDir, filename);
+  const renderVolume = async (volume: GradebookSection[], index: number): Promise<MainGradebookPart> => {
+    const { workbook, refMap, sortedRefs } = await openTemplate();
+    let lastUsedRefIndex = -1;
 
-  // حفظ جميع إعدادات القالب قبل الحفظ النهائي
-  const templateWorkbook = new ExcelJS.Workbook();
-  await templateWorkbook.xlsx.readFile(templatePath);
-  preserveTemplateSettings(templateWorkbook, workbook);
+    const findNextAvailableRef = (): number | null => {
+      // البحث البسيط والمباشر: الانتقال إلى المرجع التالي في الترتيب التسلسلي
+      if (lastUsedRefIndex + 1 < sortedRefs.length) {
+        lastUsedRefIndex++;
+        return sortedRefs[lastUsedRefIndex];
+      } else {
+        return null;
+      }
+    };
 
-  await workbook.xlsx.writeFile(exportPath);
+    for (const section of volume) {
+      const groupKey = buildGroupKey(section.className, section.division, section.subject);
+      const gradesByStudentId = payload.gradebook?.byGroup?.[groupKey]?.gradesByStudentId ?? {};
+      const remainingStudents = [...section.students];
+      let studentIndex = 0;
 
-  return { id, filename, exportPath };
+      while (remainingStudents.length > 0) {
+        // أخذ المرجع التالي المتاح للطلاب
+        const studentsRef = findNextAvailableRef();
+        if (studentsRef === null) {
+          throw new Error("تجاوز عدد الصفحات سعة القالب");
+        }
+
+        const studentsSlot = refMap.get(studentsRef);
+        if (!studentsSlot) {
+          throw new Error(`تعذر تحديد الصفحة ذات الرقم المرجعي ${studentsRef}`);
+        }
+
+        // كتابة الطلاب
+        const { sheet, row } = studentsSlot;
+
+        const classLabel = `الصف : ${section.className}`.trim();
+        const divisionLabel = `الشعبة (${section.division})`;
+        const headerRow = row + 1;
+
+        setCellPreserveStyle(sheet, `D${headerRow}`, classLabel);
+        setCellPreserveStyle(sheet, `I${headerRow}`, divisionLabel);
+
+        const studentsForPage = remainingStudents.splice(0, STUDENTS_PER_PAGE);
+        const studentStartRow = headerRow + 5;
+
+        studentsForPage.forEach((student, index) => {
+          const name = student.name;
+          const studentId = student.id;
+          const row = studentStartRow + index;
+          setCellPreserveStyle(sheet, `A${studentStartRow + index}`, studentIndex + index + 1);
+          setCellPreserveStyle(sheet, `B${studentStartRow + index}`, name);
+
+          if (studentId) {
+            const grades = gradesByStudentId[studentId] ?? {};
+            const t1Eval1 = coerceMark((grades as any).t1Eval1);
+            const t1Eval2 = coerceMark((grades as any).t1Eval2);
+            const t1Eval3 = coerceMark((grades as any).t1Eval3);
+            const t1Eval4 = coerceMark((grades as any).t1Eval4);
+            const t2Eval1 = coerceMark((grades as any).t2Eval1 ?? (grades as any).eval1);
+            const t2Eval2 = coerceMark((grades as any).t2Eval2 ?? (grades as any).eval2);
+            const t2Eval3 = coerceMark((grades as any).t2Eval3 ?? (grades as any).eval3);
+            const t2Eval4 = coerceMark((grades as any).t2Eval4 ?? (grades as any).final);
+            const completion = coerceMark((grades as any).completion);
+
+            if (t1Eval1 != null) setCellPreserveStyle(sheet, `${term1Columns.e1}${row}`, t1Eval1);
+            if (t1Eval2 != null) setCellPreserveStyle(sheet, `${term1Columns.e2}${row}`, t1Eval2);
+            if (t1Eval3 != null) setCellPreserveStyle(sheet, `${term1Columns.e3}${row}`, t1Eval3);
+            if (t1Eval4 != null) setCellPreserveStyle(sheet, `${term1Columns.e4}${row}`, t1Eval4);
+            if (t2Eval1 != null) setCellPreserveStyle(sheet, `${term2Columns.e1}${row}`, t2Eval1);
+            if (t2Eval2 != null) setCellPreserveStyle(sheet, `${term2Columns.e2}${row}`, t2Eval2);
+            if (t2Eval3 != null) setCellPreserveStyle(sheet, `${term2Columns.e3}${row}`, t2Eval3);
+            if (t2Eval4 != null) setCellPreserveStyle(sheet, `${term2Columns.e4}${row}`, t2Eval4);
+            if (completion != null) setCellPreserveStyle(sheet, `${term2Columns.completion}${row}`, completion);
+
+            const t1All = [t1Eval1, t1Eval2, t1Eval3, t1Eval4];
+            const t2All = [t2Eval1, t2Eval2, t2Eval3, t2Eval4];
+            const thirdMark = needsThirdMark(section.className, payload.year);
+            const t1Result = termTotal(t1All, thirdMark);
+            const t2Result = termTotal(t2All, thirdMark);
+            const annual = annualResult(t1All, t2All, thirdMark);
+
+            if (t1Result != null) {
+              const cell = sheet.getCell(`${term1Columns.result}${row}`);
+              if (shouldOverwriteComputedCell(cell)) setCellPreserveStyle(sheet, cell.address, t1Result);
+            }
+            if (t2Result != null) {
+              const cell = sheet.getCell(`${term2Columns.result}${row}`);
+              if (shouldOverwriteComputedCell(cell)) setCellPreserveStyle(sheet, cell.address, t2Result);
+            }
+            if (annual != null) {
+              const cell = sheet.getCell(`${term2Columns.annual}${row}`);
+              if (shouldOverwriteComputedCell(cell)) setCellPreserveStyle(sheet, cell.address, annual);
+            }
+          }
+        });
+
+        studentIndex += studentsForPage.length;
+
+        // أخذ المرجع التالي المتاح للمادة الدراسية
+        const subjectRef = findNextAvailableRef();
+        if (subjectRef === null) {
+          throw new Error("تجاوز عدد الصفحات سعة القالب");
+        }
+
+        const subjectSlot = refMap.get(subjectRef);
+        if (subjectSlot) {
+          const subjectHeaderRow = subjectSlot.row + 1;
+          const subjectDisplay = `المادة الدراسية : ${section.subject}`;
+          setCellPreserveStyle(subjectSlot.sheet, [subjectHeaderRow, SUBJECT_VALUE_COLUMN], subjectDisplay);
+        }
+      }
+    }
+
+    const id = nanoid(10);
+    const partLabel = volumes.length > 1 ? `جزء_${index + 1}_من_${volumes.length}_` : "";
+    const filename = `دفتر_العلامات_الرئيسي_${partLabel}${id}.xlsx`;
+    const exportPath = path.resolve(exportsDir, filename);
+
+    // حفظ جميع إعدادات القالب قبل الحفظ النهائي
+    const templateWorkbook = new ExcelJS.Workbook();
+    await templateWorkbook.xlsx.readFile(templatePath);
+    preserveTemplateSettings(templateWorkbook, workbook);
+
+    await workbook.xlsx.writeFile(exportPath);
+
+    return { id, filename, exportPath };
+  };
+
+  const parts: MainGradebookPart[] = [];
+  for (let index = 0; index < volumes.length; index++) {
+    parts.push(await renderVolume(volumes[index], index));
+  }
+  return { parts, warnings };
 }

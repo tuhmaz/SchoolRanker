@@ -10,6 +10,8 @@ import { getQueryFn, apiRequest, queryClient } from "@/lib/queryClient";
 import { ArrowRight, BadgeCheck, Clock, Download, FileSpreadsheet, Loader2, Printer, Save, ShieldCheck } from "lucide-react";
 import { useToast } from "@/hooks/use-toast";
 import { LoadingOverlay } from "@/components/LoadingOverlay";
+import { describeExport, downloadExport, requestExport } from "@/lib/exportFile";
+import { annualResult, needsThirdMark, partialSum, TERM_MAX } from "@shared/grades";
 
 type Student = { id: string; name: string; class: string; division: string };
 type ClassGroup = { className: string; divisions: Array<{ id: string; division: string; subjects?: Array<{ id: string; name: string }> }> };
@@ -395,19 +397,6 @@ export default function DashboardSideGradebook() {
     }
   };
 
-  const requestExport = async () => {
-    const res = await fetch("/api/export/side-gradebook", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: buildExportRequestBody(),
-    });
-    if (!res.ok) {
-      const message = await res.text();
-      throw new Error(message || "تعذر إنشاء ملف التصدير");
-    }
-    return res.json();
-  };
-
   const handleGenerate = async () => {
     if (isExporting) return;
     if (!settings || classes.length === 0 || students.length === 0) {
@@ -418,10 +407,10 @@ export default function DashboardSideGradebook() {
     setIsExporting(true);
     setShowExportOverlay(true);
     try {
-      const data = await requestExport();
+      const data = await requestExport("side-gradebook", buildExportRequestBody());
       const id = String(data.id || "");
       setLastExportId(id || null);
-      toast({ title: "تم إنشاء السجل", description: `تم تجهيز الملف: ${data.filename ?? ""}`.trim() });
+      toast({ title: "تم إنشاء السجل", description: describeExport(data) });
     } catch (e: any) {
       toast({ title: "فشل إنشاء الملف", description: String(e?.message ?? "تعذر إنشاء ملف التصدير"), variant: "destructive" });
     } finally {
@@ -440,11 +429,12 @@ export default function DashboardSideGradebook() {
     setIsExporting(true);
     setShowExportOverlay(true);
     try {
-      const data = await requestExport();
+      const data = await requestExport("side-gradebook", buildExportRequestBody());
       const id = String(data.id || "");
       setLastExportId(id || null);
-      if (id) {
-        window.open(`/api/export/side-gradebook?id=${encodeURIComponent(id)}`, "_blank");
+      await downloadExport("side-gradebook", data);
+      if (data.warnings?.length) {
+        toast({ title: "تنبيه", description: data.warnings.join("، "), variant: "destructive" });
       }
     } catch (e: any) {
       toast({ title: "تعذر التنزيل", description: String(e?.message ?? "حدث خطأ غير متوقع"), variant: "destructive" });
@@ -625,12 +615,13 @@ export default function DashboardSideGradebook() {
                           const t2Values = [g.t2Eval1 ?? g.eval1, g.t2Eval2 ?? g.eval2, g.t2Eval3 ?? g.eval3, g.t2Final ?? g.final].map((v) =>
                             normalizeGradeValue(v),
                           );
-                          const t1Total = t1Values.reduce<number>((sum, v) => (v != null ? sum + v : sum), 0);
-                          const t2Total = t2Values.reduce<number>((sum, v) => (v != null ? sum + v : sum), 0);
+                          const t1Sum = partialSum(t1Values);
+                          const t2Sum = partialSum(t2Values);
                           const t1Filled = t1Values.filter((v) => v != null).length;
                           const t2Filled = t2Values.filter((v) => v != null).length;
-                          const annualValues = [...t1Values, ...t2Values].filter((v) => v != null) as number[];
-                          const annualAvg = annualValues.length > 0 ? annualValues.reduce((sum, v) => sum + v, 0) / annualValues.length : null;
+                          const annual = t1Sum > TERM_MAX || t2Sum > TERM_MAX ? null : annualResult(t1Values, t2Values, needsThirdMark(selectedClassName, settings?.year));
+                          const totalClass = (sum: number) =>
+                            `border border-border/60 px-3 py-2 text-center text-xs ${sum > TERM_MAX ? "bg-destructive/10 font-bold text-destructive" : "text-muted-foreground"}`;
 
                           return (
                             <tr key={s.id} className="bg-white dark:bg-background">
@@ -676,7 +667,7 @@ export default function DashboardSideGradebook() {
                                   max={100}
                                 />
                               </td>
-                              <td className="border border-border/60 px-3 py-2 text-center text-xs text-muted-foreground">{t1Filled > 0 ? t1Total : "—"}</td>
+                              <td className={totalClass(t1Sum)} title={t1Sum > TERM_MAX ? "المجموع يتجاوز 100" : undefined}>{t1Filled > 0 ? t1Sum : "—"}</td>
                               <td className="border border-border/60 px-3 py-2">
                                 <Input
                                   value={(g.t2Eval1 ?? g.eval1) ?? ""}
@@ -717,9 +708,9 @@ export default function DashboardSideGradebook() {
                                   max={100}
                                 />
                               </td>
-                              <td className="border border-border/60 px-3 py-2 text-center text-xs text-muted-foreground">{t2Filled > 0 ? t2Total : "—"}</td>
+                              <td className={totalClass(t2Sum)} title={t2Sum > TERM_MAX ? "المجموع يتجاوز 100" : undefined}>{t2Filled > 0 ? t2Sum : "—"}</td>
                               <td className="border border-border/60 px-3 py-2 text-center text-xs text-muted-foreground">
-                                {annualAvg != null ? annualAvg.toFixed(2) : "—"}
+                                {annual != null ? annual : "—"}
                               </td>
                               <td className="border border-border/60 px-3 py-2">
                                 <Input value={g.note ?? ""} onChange={(e) => updateGrade(s.id, { note: parseNote(e.target.value) })} />

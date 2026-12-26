@@ -1,5 +1,6 @@
 import express, { type Request, Response, NextFunction } from "express";
 import { createServer as createHttpServer } from "http";
+import { applyBodyParsers } from "./bodyLimits";
 import { registerRoutes } from "./routes";
 import { setupVite, serveStatic, log } from "./vite";
 
@@ -76,8 +77,7 @@ app.use((req, res, next) => {
   next();
 });
 
-app.use(express.json({ limit: "50mb" }));
-app.use(express.urlencoded({ extended: false, limit: "50mb" }));
+applyBodyParsers(app);
 
 app.use((req, res, next) => {
   const start = Date.now();

@@ -1,5 +1,7 @@
 import { useEffect, useRef, type CSSProperties } from "react";
+import { useLocation } from "wouter";
 import { ADSENSE_CLIENT_ID } from "@/config/ads";
+import { AD_SCRIPT_ID, adsAllowedOn } from "@/lib/adPolicy";
 import { cn } from "@/lib/utils";
 
 interface AdSlotProps {
@@ -19,9 +21,13 @@ declare global {
   }
 }
 
-const scriptId = "adsense-sdk";
+/** لا يظهر شيء، ولا يُحمَّل سكربت الإعلانات، في الصفحات التي تعرض بيانات الطلبة. */
+export function AdSlot(props: AdSlotProps) {
+  const [location] = useLocation();
+  return adsAllowedOn(location) ? <AdSlotContent {...props} /> : null;
+}
 
-export function AdSlot({
+function AdSlotContent({
   slot,
   className,
   format = "auto",
@@ -39,13 +45,13 @@ export function AdSlot({
 
     const ensureScript = () => {
       return new Promise<void>((resolve, reject) => {
-        if (document.getElementById(scriptId)) {
+        if (document.getElementById(AD_SCRIPT_ID)) {
           resolve();
           return;
         }
 
         const script = document.createElement("script");
-        script.id = scriptId;
+        script.id = AD_SCRIPT_ID;
         script.async = true;
         script.src = `https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=${ADSENSE_CLIENT_ID}`;
         script.crossOrigin = "anonymous";

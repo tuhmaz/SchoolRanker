@@ -223,6 +223,13 @@ export const teacherRecords = pgTable("teacher_records", {
     .defaultNow(),
 });
 
+// جلسات الدخول، يديرها server/sessionStore.ts
+export const userSessions = pgTable("user_sessions", {
+  sid: varchar("sid").primaryKey(),
+  sess: jsonb("sess").notNull(),
+  expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+});
+
 export type InsertSchool = z.infer<typeof insertSchoolSchema>;
 export type InsertUser = z.infer<typeof insertUserSchema>;
 export type School = typeof schools.$inferSelect;

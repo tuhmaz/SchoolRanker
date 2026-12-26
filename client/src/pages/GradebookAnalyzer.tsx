@@ -19,8 +19,6 @@ import {
 import { useToast } from "@/hooks/use-toast";
 import { AlertCircle, ChevronDown, Download, FileSpreadsheet, Loader2, Table as TableIcon } from "lucide-react";
 import { LoadingOverlay } from "@/components/LoadingOverlay";
-import { AdSlot } from "@/components/ads/AdSlot";
-import { AD_SLOTS } from "@/config/ads";
 
 const TERM_LABELS: Record<TermKey, string> = {
   first: "الفصل الأول",
@@ -313,7 +311,6 @@ export default function GradebookAnalyzerPage() {
   const [isProcessing, setIsProcessing] = useState(false);
   const [isExporting, setIsExporting] = useState(false);
   const [showExportOverlay, setShowExportOverlay] = useState(false);
-  const [exportCountdown, setExportCountdown] = useState(0);
   const [certificateVariant, setCertificateVariant] = useState<"final" | "first-term">("final");
   const [showPrintOptions, setShowPrintOptions] = useState(true);
   const [certificateOptions, setCertificateOptions] = useState<CertificateOptionalFields>(() => {
@@ -373,14 +370,6 @@ export default function GradebookAnalyzerPage() {
       ? "border-emerald-500 focus-visible:ring-emerald-500"
       : undefined;
   };
-
-  useEffect(() => {
-    if (!showExportOverlay) return;
-    const interval = window.setInterval(() => {
-      setExportCountdown((prev) => (prev > 0 ? prev - 1 : 0));
-    }, 1000);
-    return () => window.clearInterval(interval);
-  }, [showExportOverlay]);
 
   const infoBadges = useMemo(() => {
     if (!analysis) return [];
@@ -446,11 +435,8 @@ export default function GradebookAnalyzerPage() {
 
     if (isExporting) return;
 
-    const WAIT_SECONDS = 20;
-
     try {
       setIsExporting(true);
-      setExportCountdown(WAIT_SECONDS);
       setShowExportOverlay(true);
       toast({
         title: "جاري تجهيز الشهادات",
@@ -477,10 +463,6 @@ export default function GradebookAnalyzerPage() {
       let filename: string | undefined;
       let fileBlob: Blob | null = null;
       let exportError: Error | null = null;
-
-      const minDelay = new Promise((resolve) => {
-        window.setTimeout(resolve, WAIT_SECONDS * 1000);
-      });
 
       const exportTask = (async () => {
         try {
@@ -511,7 +493,7 @@ export default function GradebookAnalyzerPage() {
         }
       })();
 
-      await Promise.all([minDelay, exportTask]);
+      await exportTask;
 
       if (exportError) {
         throw exportError;
@@ -541,7 +523,6 @@ export default function GradebookAnalyzerPage() {
     } finally {
       setIsExporting(false);
       setShowExportOverlay(false);
-      setExportCountdown(0);
     }
   };
 
@@ -570,21 +551,7 @@ export default function GradebookAnalyzerPage() {
   return (
     <div className="space-y-8" dir="rtl">
       {isProcessing && <LoadingOverlay message="جارٍ تحليل جدول العلامات..." />}
-      {showExportOverlay && (
-        <LoadingOverlay
-          message={`جارٍ إنشاء الشهادات... يرجى الانتظار ${exportCountdown > 0 ? `${exportCountdown} ثانية` : "قليلًا"}`}
-        >
-          <div className="space-y-3">
-            <p className="text-sm text-muted-foreground">بدعم من شركائنا الإعلانيين</p>
-            <AdSlot
-              slot={AD_SLOTS.contentInline}
-              className="border-none bg-transparent p-0"
-              showLabel={false}
-              insStyle={{ display: "block", minHeight: "120px" }}
-            />
-          </div>
-        </LoadingOverlay>
-      )}
+      {showExportOverlay && <LoadingOverlay message="جارٍ إنشاء الشهادات..." />}
 
       <section className="rounded-3xl border border-border/60 bg-gradient-to-b from-white via-white to-muted/20 px-6 py-8 shadow-lg dark:from-primary/20 dark:via-muted/20 dark:to-background sm:px-8">
         <div className="flex flex-col gap-6 lg:flex-row lg:items-center lg:justify-between">
